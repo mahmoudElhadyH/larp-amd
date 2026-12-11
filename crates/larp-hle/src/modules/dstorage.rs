@@ -1895,7 +1895,7 @@ fn hdd_read_ahead_mode_from(value: Option<&str>) -> HddReadAheadMode {
 
 fn hdd_read_ahead_enabled_for(mode: HddReadAheadMode, path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    let basename = lower.rsplit(['\\\\', '/']).next().unwrap_or("");
+    let basename = lower.rsplit(['\\', '/']).next().unwrap_or("");
     match mode {
         HddReadAheadMode::Off => false,
         HddReadAheadMode::Full => true,
