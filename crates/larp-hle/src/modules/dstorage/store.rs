@@ -554,8 +554,18 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     wanted_file(request, file)
 }
 
-/// Optional raw-HDD stream cache. Only small, untransformed file reads are
-/// eligible; the persistent store directory should be on an SSD for benefit.
+/// Optional raw-HDD stream cache. Untransformed file reads up to the configured
+/// limit are eligible; the persistent store directory should be on an SSD.
+fn raw_cache_max_bytes() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_RAW_CACHE_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(4 << 20, |mb| mb.clamp(1, 16) << 20)
+    })
+}
+
 pub(crate) fn raw_wanted<'a>(
     request: &Request,
     file: Option<&'a FileId>,
@@ -573,7 +583,7 @@ pub(crate) fn raw_wanted<'a>(
         || !is_hdd
         || request.options & (ZLIB | BCPACK) != 0
         || request.source_size == 0
-        || request.source_size > 256 * 1024
+        || request.source_size as usize > raw_cache_max_bytes()
         || request.source_size > request.destination_size
     {
         return None;
