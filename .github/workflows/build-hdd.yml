@@ -103,8 +103,11 @@ jobs:
           - Large reads are split into bounded chunks so urgent world requests can preempt.
           - Small sequential reads from selected world archives may use bounded RAM read-ahead.
           - Background HDD I/O is throttled; SSD/NVMe requests do not use the HDD scheduler.
+          - Default worker count is capped by installed physical RAM (4 workers at <=16 GiB).
+          - LARP_DSTORAGE_HDD_WORKERS tunes HDD worker count (default up to 4, while retaining a fast worker).
+          - LARP_DSTORAGE_PRIORITY tunes worker thread priority (-2..2; default -1).
 
-          The HDD mode is automatic by default. Optional override:
+          The HDD mode is automatic by default. Optional overrides:
           LARP_DSTORAGE_HDD_MODE=auto   (automatic detection; default)
           LARP_DSTORAGE_HDD_MODE=1      (force HDD scheduling)
           LARP_DSTORAGE_HDD_MODE=0      (disable HDD scheduling)
