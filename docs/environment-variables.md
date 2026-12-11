@@ -132,3 +132,14 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_COMPILER_GUARD` | `0`/`off`, `1`/`on` | `1` on AMD GPUs, `0` elsewhere | Wraps host D3D12 `Create*PipelineState` calls in an MSVC SEH guard (`seh_guard.c`) that catches driver shader-compiler faults (access violation, illegal instruction, uncaught C++ exception), logs the faulting `module+rva` along with the exact title pipeline key, blob key, and shader stage hashes, and returns `E_FAIL` so compilation continues instead of crashing the process. Not part of the shader cache key. |
 | `LARP_LOG_PIPELINE_COMPILE` | `1`/`stderr` or `<file path>` | unset (off) | Writes and flushes a `pipeline-compile` line (thread ID, mode, kind, title pipeline key, blob key, and shader stage hashes) immediately before every host `Create*PipelineState` call, plus `pipeline-compile-CRASH` lines when `LARP_COMPILER_GUARD` catches a fault. Useful for deterministic crash-hash identification with `LARP_PIPELINE_WORKERS=1`. |
 | `LARP_PIPELINE_WORKERS` | `low`, `medium`, `high`, `max`, `<1..32>` | unset (alias for `LARP_PRELOAD_THREADS`) | Alias for `LARP_PRELOAD_THREADS` (checked first when set). |
+
+
+## HDD / rotational storage scheduling
+
+The HDD scheduler is enabled automatically when Windows reports a rotational seek penalty for the opened game-data volume. SSD/NVMe and memory-source requests stay on the fast path.
+
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_DSTORAGE_HDD_MODE` | `auto`, `1`, `0`, `on`, `off`, `true`, `false`, `soft` | `auto` (automatic device detection) | Forces HDD scheduling on (`1`/`on`/`true`/`soft`), disables it (`0`/`off`/`false`), or uses Windows device detection (`auto`). |
+
+HDD scheduling uses priority classes for world/collision, general archive, and background media reads; bounded read chunks allow urgent reads to get service between chunks. Selected small sequential world-archive reads can use a bounded RAM read-ahead cache. Background HDD reads are throttled so they do not occupy the disk continuously. These HDD-specific controls do not serialize SSD/NVMe reads.
