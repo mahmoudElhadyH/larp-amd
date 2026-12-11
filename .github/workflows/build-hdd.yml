@@ -106,6 +106,8 @@ jobs:
           - Default worker count is capped by installed physical RAM (4 workers at <=16 GiB).
           - LARP_DSTORAGE_HDD_WORKERS tunes HDD worker count (default up to 4, while retaining a fast worker).
           - LARP_DSTORAGE_PRIORITY tunes worker thread priority (-2..2; default -1).
+          - LARP_DSTORAGE_IO=direct opts into sector-aligned Windows unbuffered reads; unsupported or unaligned reads fall back to buffered I/O.
+          - LARP_DSTORAGE_RAW_CACHE=1 opts into a persistent cache for small raw HDD reads; place the configured DirectStorage cache directory on an SSD.
 
           The HDD mode is automatic by default. Optional overrides:
           LARP_DSTORAGE_HDD_MODE=auto   (automatic detection; default)
