@@ -32,7 +32,7 @@ const INDEX_HEADER_SIZE: usize = 24;
 const INDEX_ENTRY_SIZE: usize = 64;
 const RECORD_ALIGN: u64 = 64;
 
-/// Default maximum on-disk size: 8 GiB (`LARP_DSTORAGE_CACHE_GB=8192`).
+/// Default maximum on-disk size: 20 GiB (`LARP_DSTORAGE_CACHE_GB=20`).
 const DEFAULT_CAP_MB: u64 = 20 * 1024;
 const MIN_CAP_BYTES: u64 = 64 << 20;
 const MAX_CAP_BYTES: u64 = 64 << 30;
@@ -212,8 +212,7 @@ pub(crate) struct BcpackCache {
 
 impl BcpackCache {
     /// Returns the process-wide cache if enabled by `LARP_DSTORAGE_CACHE` and
-    /// a cache directory on an SSD is configured (`LARP_DSTORAGE_CACHE_DIR` or
-    /// `LARP_DSTORAGE_CACHE_DIR`).
+    /// a cache directory on an SSD is configured (`LARP_DSTORAGE_CACHE_DIR`).
     pub(crate) fn global() -> Option<&'static BcpackCache> {
         static CACHE: OnceLock<Option<BcpackCache>> = OnceLock::new();
         CACHE.get_or_init(Self::from_env).as_ref()
