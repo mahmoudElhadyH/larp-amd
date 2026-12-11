@@ -89,6 +89,7 @@ jobs:
           $target = $candidates | Where-Object { $_.FullName -match '[\\/]bin[\\/]larp\.exe$' } | Select-Object -First 1
           if (-not $target) { $target = $candidates | Select-Object -First 1 }
           Copy-Item -LiteralPath $built.Path -Destination $target.FullName -Force
+          Copy-Item -LiteralPath "launcher-hdd-ssd.cmd" -Destination (Join-Path $root "launcher-hdd-ssd.cmd") -Force
           $notes = @"
           LARP AMD — HDD storage optimization build
 
@@ -109,7 +110,7 @@ jobs:
           - LARP_DSTORAGE_IO=direct opts into sector-aligned Windows unbuffered reads; unsupported or unaligned reads fall back to buffered I/O.
           - HDD reads automatically use a persistent DirectStorage cache for eligible small raw reads; decoded BCPack results are cached too.
           - The default cache cap is 20 GiB and is shared by raw and decoded entries.
-          - Set LARP_DSTORAGE_CACHE_DIR to a folder on an SSD (e.g. D:\LARP-SSD-Cache) while keeping game files on HDD.
+          - The included launcher-hdd-ssd.cmd puts the cache on C:\\LARP-SSD-Cache while keeping game files on HDD.\n          - The launcher uses up to 20 GiB for cache and lowers that cap when needed to leave 4 GiB free on C:.
           - Set LARP_DSTORAGE_RAW_CACHE=0 to disable raw HDD caching.
 
           The HDD mode is automatic by default. Optional overrides:
@@ -119,7 +120,7 @@ jobs:
 
           Install:
           1. Extract this complete ZIP into a new folder.
-          2. Start the included launcher as usual.
+          2. Start launcher-hdd-ssd.cmd to apply the HDD + SSD cache profile, then use the launcher as usual.
           3. Keep your existing data/cache folders and copy them only if you are updating.
 
           This package contains the runtime and launcher files only. It does not contain game files.
