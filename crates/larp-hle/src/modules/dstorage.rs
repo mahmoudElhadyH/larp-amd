@@ -726,7 +726,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 started += usize::from(
                     std::thread::Builder::new()
                         .name("dstorage fallback".into())
-                        .spawn(|| work(scheduler, WorkerKind::Any))
+                        .spawn(move || work(scheduler, WorkerKind::Any, priority))
                         .is_ok(),
                 );
                 for i in 0..workers.saturating_sub(1) {
@@ -743,7 +743,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     fast_started += usize::from(
                         std::thread::Builder::new()
                             .name(format!("dstorage fast {i}"))
-                            .spawn(|| work(scheduler, WorkerKind::Fast))
+                            .spawn(move || work(scheduler, WorkerKind::Fast, priority))
                             .is_ok(),
                     );
                 }
