@@ -16,7 +16,7 @@ set "LARP_DSTORAGE_PRIORITY=-1"
 set "LARP_DSTORAGE_RAW_CACHE=1"
 rem Cache raw HDD reads up to 4 MiB (configurable 1..16 MiB) on the SSD.
 set "LARP_DSTORAGE_RAW_CACHE_MAX_MB=4"
-set "LARP_DSTORAGE_IO=buffered"
+set "LARP_DSTORAGE_IO=direct"
 
 rem Keep at least 4 GiB free on C:. Reduce the cache cap if less than 24 GiB is free.
 for /f %%G in ('powershell -NoProfile -Command "[math]::Floor((Get-PSDrive -Name C).Free / 1GB)" 2^>nul') do set "FREE_GB=%%G"
@@ -39,8 +39,8 @@ echo Cache:      %LARP_DSTORAGE_CACHE_DIR%
 echo Cache cap:  %LARP_DSTORAGE_CACHE_GB% GiB
 echo HDD mode:   %LARP_DSTORAGE_HDD_MODE%
 echo.
-echo Direct I/O stays buffered for compatibility. The engine's sector-aligned
-echo Direct I/O mode remains an optional A/B test, not a forced setting.
+echo Direct I/O: FORCED for HDD reads (FILE_FLAG_NO_BUFFERING + OVERLAPPED).
+echo Unaligned / EOF-tail reads safely fall back to buffered I/O.
 echo.
 
 if not exist "%~dp0launcher.cmd" (
