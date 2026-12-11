@@ -390,6 +390,8 @@ enum Io {
     Handles,
     Overlapped,
     Direct,
+    /// Select direct unbuffered reads for HDDs and buffered per-worker handles for SSDs.
+    Auto,
 }
 
 impl Io {
@@ -401,7 +403,8 @@ impl Io {
                 "one" => Io::One,
                 "overlapped" => Io::Overlapped,
                 "direct" => Io::Direct,
-                "handles" | "" => Io::Handles,
+                "auto" | "" => Io::Auto,
+                "handles" => Io::Handles,
                 other => {
                     tracing::warn!(value = other, "dstorage: invalid LARP_DSTORAGE_IO; using handles");
                     Io::Handles
@@ -427,13 +430,13 @@ impl Files {
         let handles = match io {
             Io::One => 0,
             Io::Overlapped => 1,
-            Io::Handles | Io::Direct => workers,
+            Io::Handles | Io::Direct | Io::Auto => workers,
         };
         tracing::debug!(?io, handles, "dstorage: file handles initialized");
         Self {
             first,
             others: (0..handles).map(|_| OnceLock::new()).collect(),
-            direct_others: (0..if io == Io::Direct { workers } else { 0 })
+            direct_others: (0..if matches!(io, Io::Direct | Io::Auto) { workers } else { 0 })
                 .map(|_| OnceLock::new()).collect(),
             io,
         }
@@ -455,7 +458,7 @@ impl Files {
             Io::One => self.first.seek_read(out, offset),
             Io::Handles => self.for_thread().seek_read(out, offset),
             Io::Overlapped => read_overlapped(self.for_thread(), out, offset),
-            Io::Direct if is_hdd => {
+            Io::Direct | Io::Auto if is_hdd => {
                 let index = this_thread() % self.direct_others.len();
                 let direct = self.direct_others[index]
                     .get_or_init(|| reopen_with_flags(&self.first, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING));
@@ -473,7 +476,7 @@ impl Files {
                 }
                 read_overlapped(self.for_thread(), out, offset)
             }
-            Io::Direct => self.for_thread().seek_read(out, offset),
+            Io::Direct | Io::Auto => self.for_thread().seek_read(out, offset),
         }
     }
 }
@@ -2175,7 +2178,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // Match Hydra: Direct I/O and HDD read-ahead use different physical read paths.
     // Do not let the buffered read-ahead path bypass the forced unbuffered handle.
     let read_ahead_eligible = hdd_read_ahead_enabled(&instance.state.path)
-        && files.io != Io::Direct;
+        && !matches!(files.io, Io::Direct | Io::Auto);
     let mut done = 0usize;
     while done < out.len() {
         let chunk_len = (out.len() - done).min(512 * 1024);
