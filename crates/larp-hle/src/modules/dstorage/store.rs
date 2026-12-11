@@ -48,7 +48,7 @@ pub(crate) fn check() -> bool {
 
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
 /// The layout of the two files.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 1;
 /// Magic and identity.
 const HEADER: u64 = 48;
 const KEY: usize = 48;
