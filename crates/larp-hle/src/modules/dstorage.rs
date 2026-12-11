@@ -1877,6 +1877,45 @@ impl HddReadAhead {
 
 static HDD_READAHEAD: OnceLock<Mutex<HddReadAhead>> = OnceLock::new();
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HddReadAheadMode {
+    Off,
+    Soft,
+    Full,
+}
+
+fn hdd_read_ahead_mode_from(value: Option<&str>) -> HddReadAheadMode {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("full" | "1" | "on" | "true") => HddReadAheadMode::Full,
+        Some("off" | "0" | "false") => HddReadAheadMode::Off,
+        Some("soft" | "2") | None => HddReadAheadMode::Soft,
+        Some(_) => HddReadAheadMode::Soft,
+    }
+}
+
+fn hdd_read_ahead_enabled_for(mode: HddReadAheadMode, path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let basename = lower.rsplit(['\\\\', '/']).next().unwrap_or("");
+    match mode {
+        HddReadAheadMode::Off => false,
+        HddReadAheadMode::Full => true,
+        HddReadAheadMode::Soft => basename.ends_with(".ttpf") || basename == "levels.rpf",
+    }
+}
+
+/// Soft mirrors Hydra's selective archive read-ahead; Full enables the same
+/// bounded 16 x 256 KiB RAM cache for every HDD archive (4 MiB maximum).
+fn hdd_read_ahead_enabled(path: &str) -> bool {
+    static MODE: OnceLock<HddReadAheadMode> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_DSTORAGE_READAHEAD").ok();
+        let mode = hdd_read_ahead_mode_from(raw.as_deref());
+        tracing::info!(?mode, "dstorage: HDD read-ahead mode (LARP_DSTORAGE_READAHEAD)");
+        mode
+    });
+    hdd_read_ahead_enabled_for(mode, path)
+}
+
 /// Returns Some(bytes read) when a small request is served by the HDD
 /// read-ahead cache; None means the caller should use the ordinary read path.
 fn hdd_read_ahead(file: &std::fs::File, file_id: u64, offset: u64, out: &mut [u8], is_hdd: bool) -> std::io::Result<Option<usize>> {
@@ -1981,15 +2020,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 
     let class = hdd_request_class(&instance.state.path);
     let file_id = instance.state.cache_id;
+    let read_ahead_eligible = hdd_read_ahead_enabled(&instance.state.path);
     let mut done = 0usize;
     while done < out.len() {
         let chunk_len = (out.len() - done).min(512 * 1024);
         let chunk = &mut out[done..done + chunk_len];
         let offset = request.offset + done as u64;
         let _hdd = HDD_ARBITER.acquire(class, file_id, offset, chunk.len());
-        let basename = instance.state.path.to_ascii_lowercase()
-            .rsplit(['\\', '/']).next().unwrap_or("").to_owned();
-        let read_ahead_eligible = basename.ends_with(".ttpf") || basename == "levels.rpf";
         let result = if read_ahead_eligible && chunk.len() <= HDD_READAHEAD_MAX_REQ {
             match hdd_read_ahead(file, file_id, offset, chunk, true) {
                 Ok(Some(n)) if n == chunk.len() => Ok(n),
@@ -2091,6 +2128,20 @@ mod queue_tests {
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.
+    #[test]
+    fn hdd_read_ahead_modes_match_soft_and_full_policy() {
+        assert_eq!(hdd_read_ahead_mode_from(None), HddReadAheadMode::Soft);
+        assert_eq!(hdd_read_ahead_mode_from(Some("soft")), HddReadAheadMode::Soft);
+        assert_eq!(hdd_read_ahead_mode_from(Some("1")), HddReadAheadMode::Full);
+        assert_eq!(hdd_read_ahead_mode_from(Some("full")), HddReadAheadMode::Full);
+        assert_eq!(hdd_read_ahead_mode_from(Some("off")), HddReadAheadMode::Off);
+        assert!(hdd_read_ahead_enabled_for(HddReadAheadMode::Soft, "G:\\levels.rpf"));
+        assert!(hdd_read_ahead_enabled_for(HddReadAheadMode::Soft, "G:\\textures.ttpf"));
+        assert!(!hdd_read_ahead_enabled_for(HddReadAheadMode::Soft, "G:\\audio.rpf"));
+        assert!(hdd_read_ahead_enabled_for(HddReadAheadMode::Full, "G:\\audio.rpf"));
+        assert!(!hdd_read_ahead_enabled_for(HddReadAheadMode::Off, "G:\\levels.rpf"));
+    }
+
     #[test]
     fn the_queue_table_has_room_after_its_last_method() {
         let table = &QUEUE_VTABLE.0;
