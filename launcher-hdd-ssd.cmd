@@ -13,6 +13,8 @@ set "LARP_DSTORAGE_FILE_READS=1"
 set "LARP_DSTORAGE_READAHEAD=full"
 set "LARP_DSTORAGE_PRIORITY=-1"
 set "LARP_DSTORAGE_RAW_CACHE=1"
+rem Cache raw HDD reads up to 4 MiB (configurable 1..16 MiB) on the SSD.
+set "LARP_DSTORAGE_RAW_CACHE_MAX_MB=4"
 set "LARP_DSTORAGE_IO=buffered"
 
 rem Keep at least 4 GiB free on C:. Reduce the cache cap if less than 24 GiB is free.
