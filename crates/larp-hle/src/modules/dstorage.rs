@@ -1389,6 +1389,35 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+/// Stable key for Hydra's bounded ring SSD cache. File identity includes the
+/// resolved archive basename, size and modification time; request identity
+/// includes the exact transform and source/destination ranges.
+fn hydra_cache_key(request: &Request) -> Option<super::bcpack_cache::CacheKey> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return None;
+    }
+    // SAFETY: file requests point to an Instance<File> created by open_file.
+    let file = unsafe { &*request.source.cast::<Instance<File>>() };
+    let file_id = super::bcpack_cache::file_cache_id(&file.state.files.first, &file.state.path);
+    if file_id == 0 { return None; }
+    let compressed = request.options & (ZLIB | BCPACK);
+    if compressed == 0 {
+        if !hdd_storage_mode(&file.state) || request.source_size == 0
+            || request.source_size > 4 * 1024 * 1024
+            || request.source_size > request.destination_size { return None; }
+        return Some(super::bcpack_cache::CacheKey {
+            file_id, offset: request.offset, source_size: request.source_size,
+            dest_size: request.source_size, transform: 0, intermediate_size: 0,
+        });
+    }
+    Some(super::bcpack_cache::CacheKey {
+        file_id, offset: request.offset, source_size: request.source_size,
+        dest_size: request.destination_size, transform: compressed as u32
+            | if request.options & BCPACK != 0 && bcpack::wd1_bcpack_fix_enabled() { 1 << 16 } else { 0 },
+        intermediate_size: if request.options & ZLIB != 0 { request.intermediate_size } else { 0 },
+    })
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -1470,6 +1499,20 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         return Ok(Served::Plain);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // Hydra's bounded ring cache evicts old ranges automatically instead of
+    // permanently stopping writes when the SSD cache reaches its cap.
+    let ring_cache = super::bcpack_cache::BcpackCache::global();
+    let ring_key = ring_cache.and_then(|_| hydra_cache_key(request));
+    if let (Some(cache), Some(key)) = (ring_cache, ring_key)
+        && let Some(entry) = cache.lookup(&key)
+    {
+        let mut missed = false;
+        let result = into_destination(request, into, size, |out| {
+            if let Some(n) = cache.try_read_entry(&key, entry, out) { Ok(n) }
+            else { missed = true; Err(E_PENDING) }
+        });
+        if !missed { result?; return Ok(Served::Stored); }
+    }
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
@@ -1497,6 +1540,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
+            if let (Some(cache), Some(key)) = (ring_cache, ring_key) {
+                cache.enqueue_write(key, &out[..n]);
+            }
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
