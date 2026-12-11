@@ -1314,16 +1314,35 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        // A file read into a title address is the kernel's write, and the
-        // kernel does not fault into the GPU side's guard: a block guarded
-        // again between `kernel_write_begins` and the read (the guard over all
-        // the views of a page protects other views from other threads) made
-        // the read fail with ERROR_INVALID_USER_BUFFER, and the title stops
-        // at the failed request (runs amd-C and amd-C2, seconds after the
-        // world's first frame). It is read beside and copied in: our copy
-        // faults into the guard like the title's own writes.
+        // Optional persistent raw-HDD cache. The cache directory should live
+        // on SSD; misses still read the original archive and enqueue a bounded
+        // background store write without blocking the streaming worker.
+        let raw_wanted = if options & MEMORY_SOURCE == 0 {
+            // SAFETY: file requests point to an Instance<File> created by open_file.
+            let file = unsafe { &*request.source.cast::<Instance<File>>() };
+            store::raw_wanted(request, file.state.id.as_ref(), hdd_storage_mode(&file.state))
+        } else {
+            None
+        };
+        if let Some(wanted) = &raw_wanted
+            && let Some(stored) = stats::timed(Phase::Store, || wanted.get())
+            && stored.bytes().len() == size
+        {
+            let bytes = stored.bytes();
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out.copy_from_slice(bytes);
+                    Ok(size)
+                })
+            })?;
+            return Ok(Served::Stored);
+        }
+
+        // A file read into a title address is bounced through host memory:
+        // the copy faults into the guard like the title's own writes.
         let bounce = options & MEMORY_SOURCE == 0;
-        return stats::timed(Phase::Write, || {
+        let mut kept = None;
+        let result = stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
                     return read_into(request, out).map(|()| size);
@@ -1331,11 +1350,17 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 let mut data = vec![0; size];
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
+                if let Some(wanted) = &raw_wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&data));
+                }
                 Ok(size)
             })
-        })
-        .map(|()| Served::Plain)
-        .map_err(|hr| fail(hr, "copying"));
+        });
+        result.map_err(|hr| fail(hr, "copying"))?;
+        if let (Some(wanted), Some(kept)) = (raw_wanted, kept) {
+            wanted.put(kept);
+        }
+        return Ok(Served::Plain);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
