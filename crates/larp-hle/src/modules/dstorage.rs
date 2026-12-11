@@ -1460,6 +1460,28 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+/// Whether raw HDD reads should use the persistent SSD stream cache.
+fn raw_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_RAW_CACHE")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+/// Maximum raw HDD read size admitted to the persistent SSD cache (1..=16 MiB).
+fn raw_cache_max_bytes() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_RAW_CACHE_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 16) * 1024 * 1024
+    })
+}
+
 /// Stable key for Hydra's bounded ring SSD cache. File identity includes the
 /// resolved archive basename, size and modification time; request identity
 /// includes the exact transform and source/destination ranges.
@@ -1473,8 +1495,8 @@ fn hydra_cache_key(request: &Request) -> Option<super::bcpack_cache::CacheKey> {
     if file_id == 0 { return None; }
     let compressed = request.options & (ZLIB | BCPACK);
     if compressed == 0 {
-        if !hdd_storage_mode(&file.state) || request.source_size == 0
-            || request.source_size > 4 * 1024 * 1024
+        if !raw_cache_enabled() || !hdd_storage_mode(&file.state) || request.source_size == 0
+            || request.source_size as usize > raw_cache_max_bytes()
             || request.source_size > request.destination_size { return None; }
         return Some(super::bcpack_cache::CacheKey {
             file_id, offset: request.offset, source_size: request.source_size,
