@@ -659,9 +659,17 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok(),
             );
         } else {
-            // Two HDD workers let one request decode while another waits for
-            // or performs the serialized disk read. Keep a fast worker too.
-            let hdd_target = if workers >= 3 { 2 } else { 1 };
+            // Match Hydra's small-memory worker budget more closely: allow up
+            // to four HDD jobs to overlap disk waits with CPU decompression,
+            // while the HDD arbiter still serializes physical seeks. Keep at
+            // least one worker for fast-storage and memory-source requests.
+            // LARP_DSTORAGE_HDD_WORKERS can tune this for slower/faster CPUs.
+            let default_hdd_workers = workers.saturating_sub(1).min(4).max(1);
+            let hdd_target = std::env::var("LARP_DSTORAGE_HDD_WORKERS")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .map(|count| count.clamp(1, workers.saturating_sub(1).max(1)))
+                .unwrap_or(default_hdd_workers);
             for i in 0..hdd_target {
                 hdd_started += usize::from(
                     std::thread::Builder::new()
