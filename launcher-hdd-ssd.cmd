@@ -4,6 +4,7 @@ setlocal EnableExtensions EnableDelayedExpansion
 rem HDD remains the game drive. Put the persistent DirectStorage cache on the SSD.
 set "LARP_DSTORAGE_CACHE_DIR=C:\LARP-SSD-Cache"
 set "LARP_DSTORAGE_CACHE_GB=20"
+set "LARP_DSTORAGE_CACHE=1"
 
 rem Conservative HDD streaming defaults for a 16 GiB RAM / 6-core CPU system.
 set "LARP_DSTORAGE_HDD_MODE=auto"
