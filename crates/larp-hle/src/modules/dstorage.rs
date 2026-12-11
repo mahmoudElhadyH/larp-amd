@@ -1453,13 +1453,21 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Optional persistent raw-HDD cache. The cache directory should live
         // on SSD; misses still read the original archive and enqueue a bounded
         // background store write without blocking the streaming worker.
-        let raw_wanted = if options & MEMORY_SOURCE == 0 {
-            // SAFETY: file requests point to an Instance<File> created by open_file.
-            let file = unsafe { &*request.source.cast::<Instance<File>>() };
-            store::raw_wanted(request, file.state.id.as_ref(), hdd_storage_mode(&file.state))
-        } else {
-            None
-        };
+        let ring_cache = super::bcpack_cache::BcpackCache::global();
+        let ring_key = ring_cache.and_then(|_| hydra_cache_key(request));
+        if let (Some(cache), Some(key)) = (ring_cache, ring_key)
+            && let Some(entry) = cache.lookup(&key)
+        {
+            let mut missed = false;
+            let result = into_destination(request, into, size, |out| {
+                if let Some(n) = cache.try_read_entry(&key, entry, out) && n == size { Ok(n) }
+                else { missed = true; Err(E_PENDING) }
+            });
+            if !missed { result?; return Ok(Served::Stored); }
+        }
+        // The Hydra ring cache now owns raw HDD entries too; avoid duplicating
+        // every payload in the legacy append-only store.
+        let raw_wanted: Option<store::Wanted<'_>> = None;
         if let Some(wanted) = &raw_wanted
             && let Some(stored) = stats::timed(Phase::Store, || wanted.get())
             && stored.bytes().len() == size
@@ -1486,6 +1494,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 let mut data = vec![0; size];
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
+                if let (Some(cache), Some(key)) = (ring_cache, ring_key) {
+                    cache.enqueue_write(key, &data);
+                }
                 if let Some(wanted) = &raw_wanted {
                     kept = stats::timed(Phase::Store, || wanted.keep(&data));
                 }
@@ -1515,7 +1526,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    // The ring cache replaces the append-only decoded store for compressed
+    // requests; keeping both would double the SSD footprint.
+    let wanted: Option<store::Wanted<'_>> = None;
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
