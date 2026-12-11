@@ -611,6 +611,46 @@ fn worker_accepts(request: &Request, worker: WorkerKind) -> bool {
     }
 }
 
+/// Read physical RAM so the default worker pool does not compete with
+/// the game's renderer and asset decompression for memory bandwidth.
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        // SAFETY: MEMORYSTATUSEX is a plain Win32 POD struct.
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: dwLength is initialized and Windows fills the structure.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0)
+        .then_some(mem.ullTotalPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+/// Hydra's conservative physical-RAM tiers for the default worker count.
+/// Explicit LARP_DSTORAGE_WORKERS remains an intentional user override.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+fn dstorage_worker_priority() -> i32 {
+    std::env::var("LARP_DSTORAGE_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(-1, |p| p.clamp(-2, 2))
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -642,12 +682,15 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let ram_gib = total_ram_gib();
+        let ram_cap = memory_cap(ram_gib);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+            .unwrap_or(default_workers.min(ram_cap).max(1));
+        let priority = dstorage_worker_priority();
         let mut started = 0usize;
         let mut hdd_started = 0usize;
         let mut fast_started = 0usize;
@@ -655,7 +698,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             started += usize::from(
                 std::thread::Builder::new()
                     .name("dstorage any".into())
-                    .spawn(|| work(scheduler, WorkerKind::Any))
+                    .spawn(move || work(scheduler, WorkerKind::Any, priority))
                     .is_ok(),
             );
         } else {
@@ -674,7 +717,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 hdd_started += usize::from(
                     std::thread::Builder::new()
                         .name(format!("dstorage hdd {i}"))
-                        .spawn(|| work(scheduler, WorkerKind::Hdd))
+                        .spawn(move || work(scheduler, WorkerKind::Hdd, priority))
                         .is_ok(),
                 );
             }
@@ -690,11 +733,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     fast_started += usize::from(
                         std::thread::Builder::new()
                             .name(format!("dstorage fast {i}"))
-                            .spawn(|| work(scheduler, WorkerKind::Fast))
+                            .spawn(move || work(scheduler, WorkerKind::Fast, priority))
                             .is_ok(),
                     );
                 }
             } else {
+                tracing::info!(workers, ram_gib = ?ram_gib, ram_cap, priority, hdd_workers = hdd_target, "dstorage: worker pool configured (LARP_DSTORAGE_WORKERS, LARP_DSTORAGE_PRIORITY)");
                 for i in 0..workers.saturating_sub(hdd_started) {
                     fast_started += usize::from(
                         std::thread::Builder::new()
@@ -739,12 +783,13 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, worker: WorkerKind) {
+fn work(scheduler: &'static Scheduler, worker: WorkerKind, priority: i32) {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-        // Keep storage workers below the game thread while retaining CPU parallelism.
-        let _ = SetThreadPriority(GetCurrentThread(), -1);
+        // Keep storage workers below the game thread by default; allow tuning
+        // from -2 (lowest) to 2 (highest) for measured CPU-bound workloads.
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
     }
     let mut lanes = scheduler.lock();
     loop {
