@@ -107,7 +107,10 @@ jobs:
           - LARP_DSTORAGE_HDD_WORKERS tunes HDD worker count (default up to 4, while retaining a fast worker).
           - LARP_DSTORAGE_PRIORITY tunes worker thread priority (-2..2; default -1).
           - LARP_DSTORAGE_IO=direct opts into sector-aligned Windows unbuffered reads; unsupported or unaligned reads fall back to buffered I/O.
-          - LARP_DSTORAGE_RAW_CACHE=1 opts into a persistent cache for small raw HDD reads; place the configured DirectStorage cache directory on an SSD.
+          - HDD reads automatically use a persistent DirectStorage cache for eligible small raw reads; decoded BCPack results are cached too.
+          - The default cache cap is 20 GiB and is shared by raw and decoded entries.
+          - Set LARP_DSTORAGE_CACHE_DIR to a folder on an SSD (e.g. D:\LARP-SSD-Cache) while keeping game files on HDD.
+          - Set LARP_DSTORAGE_RAW_CACHE=0 to disable raw HDD caching.
 
           The HDD mode is automatic by default. Optional overrides:
           LARP_DSTORAGE_HDD_MODE=auto   (automatic detection; default)
