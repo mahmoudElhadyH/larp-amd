@@ -1508,8 +1508,10 @@ fn hydra_cache_key(request: &Request) -> Option<super::bcpack_cache::CacheKey> {
     }
     Some(super::bcpack_cache::CacheKey {
         file_id, offset: request.offset, source_size: request.source_size,
-        dest_size: request.destination_size, transform: compressed as u32
-            | if request.options & BCPACK != 0 && bcpack::wd1_bcpack_fix_enabled() { 1 << 16 } else { 0 },
+        // The current larp-formats BCPack decoder has a single stable BC7
+        // dictionary interpretation; there is no WD1 fix toggle in this tree.
+        // Keep the transform key limited to the actual requested codecs.
+        dest_size: request.destination_size, transform: compressed as u32,
         intermediate_size: if request.options & ZLIB != 0 { request.intermediate_size } else { 0 },
     })
 }
