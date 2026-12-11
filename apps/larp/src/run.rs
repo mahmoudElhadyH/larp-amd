@@ -34,8 +34,16 @@ pub fn run(
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    // DirectStorage's decoded results, beside the translations.
-    larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    // DirectStorage's persistent decoded/raw cache. It can live on a separate
+    // SSD while the title's archives remain on a rotational HDD.
+    let dstorage_cache = std::env::var_os("LARP_DSTORAGE_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(|| cfg.cache_subdir("dstorage"))?;
+    std::fs::create_dir_all(&dstorage_cache)
+        .with_context(|| format!("creating DirectStorage cache {}", dstorage_cache.display()))?;
+    println!("dstorage cache {}", dstorage_cache.display());
+    larp_hle::modules::dstorage::use_cache(dstorage_cache);
     let image = larp_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
