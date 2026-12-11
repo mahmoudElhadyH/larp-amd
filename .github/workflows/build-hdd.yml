@@ -4,11 +4,6 @@ on:
   push:
     branches:
       - hdd-storage-optimizations
-    paths:
-      - '**.rs'
-      - '**.toml'
-      - '**.lock'
-      - '.github/workflows/build-hdd.yml'
   pull_request:
     branches:
       - main
