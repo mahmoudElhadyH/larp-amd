@@ -141,6 +141,7 @@ The HDD scheduler is enabled automatically when Windows reports a rotational see
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_DSTORAGE_HDD_MODE` | `auto`, `1`, `0`, `on`, `off`, `true`, `false`, `soft` | `auto` (automatic device detection) | Forces HDD scheduling on (`1`/`on`/`true`/`soft`), disables it (`0`/`off`/`false`), or uses Windows device detection (`auto`). |
-| `LARP_DSTORAGE_FILE_READS` | `1`–`64` | worker count | Caps simultaneous DirectStorage archive reads independently of decompression workers. For a slow HDD, start by testing `2`; for SSD/NVMe, leave unset or use a higher value. |
+| `LARP_DSTORAGE_FILE_READS` | `1`–`64` | `1` on HDD; otherwise unset | Caps simultaneous physical archive reads independently of decompression workers. Keep the HDD default at `1` initially to avoid seek thrashing; SSD/NVMe is not capped unless explicitly configured. |
+| `LARP_DSTORAGE_HDD_WORKERS` | `1`–`64` | Up to `4` (leaves at least one fast worker) | Number of DirectStorage workers allowed to process HDD requests. More workers overlap HDD waits with CPU decompression; physical HDD reads remain arbitrated. Tune only after measuring scene-loading performance. |
 
 HDD scheduling uses priority classes for world/collision, general archive, and background media reads; bounded read chunks allow urgent reads to get service between chunks. Selected small sequential world-archive reads can use a bounded RAM read-ahead cache. Background HDD reads are throttled so they do not occupy the disk continuously. These HDD-specific controls do not serialize SSD/NVMe reads.
