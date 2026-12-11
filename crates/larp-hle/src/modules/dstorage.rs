@@ -386,6 +386,7 @@ static NEXT_HDD_FILE_ID: AtomicU64 = AtomicU64::new(1);
 struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
+    direct_others: Box<[OnceLock<Option<std::fs::File>>]>,
 }
 
 impl Files {
@@ -394,6 +395,7 @@ impl Files {
         Self {
             first,
             others: (0..workers).map(|_| OnceLock::new()).collect(),
+            direct_others: (0..workers).map(|_| OnceLock::new()).collect(),
         }
     }
 
@@ -406,6 +408,111 @@ impl Files {
             .as_ref()
             .unwrap_or(&self.first)
     }
+
+    /// Direct I/O is opt-in and used only for rotational storage. Reads that
+    /// cannot satisfy Windows' sector alignment constraints fall back to the
+    /// ordinary cached handle without failing the DirectStorage request.
+    fn read_at(&self, out: &mut [u8], offset: u64, is_hdd: bool) -> std::io::Result<usize> {
+        if is_hdd && direct_io_enabled() && !self.direct_others.is_empty() {
+            let index = this_thread() % self.direct_others.len();
+            let direct = self.direct_others[index].get_or_init(|| reopen_direct(&self.first));
+            if let Some(file) = direct.as_ref() {
+                match read_direct(file, out, offset) {
+                    Ok(Some(n)) => return Ok(n),
+                    Ok(None) => {}
+                    Err(error) => {
+                        static WARNED: AtomicBool = AtomicBool::new(false);
+                        if !WARNED.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(%error, "dstorage: unbuffered HDD read failed; falling back to buffered reads");
+                        }
+                    }
+                }
+            }
+        }
+        self.for_thread().seek_read(out, offset)
+    }
+}
+
+fn direct_io_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("LARP_DSTORAGE_IO").unwrap_or_default();
+        matches!(value.trim().to_ascii_lowercase().as_str(), "direct" | "1" | "on" | "true")
+    })
+}
+
+/// Opens a per-worker handle with Windows unbuffered + overlapped I/O.
+fn reopen_direct(file: &std::fs::File) -> Option<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, ReOpenFile};
+
+    // SAFETY: the original handle is owned by Files and remains open.
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, "dstorage: direct-I/O handle unavailable; using buffered reads");
+        return None;
+    }
+    // SAFETY: this is a newly opened handle owned by this File.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// Reads a sector-aligned span through a FILE_FLAG_NO_BUFFERING handle.
+/// Returns None for unaligned EOF tails or requests too large for the bounded
+/// scratch buffer; the caller then retries through the normal cached handle.
+fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<Option<usize>> {
+    const SECTOR: usize = 4096;
+    const MAX_READ: usize = 1 << 20;
+    if out.is_empty() {
+        return Ok(Some(0));
+    }
+    let end = offset.checked_add(out.len() as u64).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "direct read range overflow")
+    })?;
+    let file_len = file.metadata()?.len();
+    if end > file_len {
+        return Ok(None);
+    }
+    let sector = SECTOR as u64;
+    let aligned_start = offset & !(sector - 1);
+    let aligned_end = end.checked_add(sector - 1).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "direct read alignment overflow")
+    })? & !(sector - 1);
+    if aligned_end > file_len {
+        return Ok(None);
+    }
+    let aligned_len = usize::try_from(aligned_end - aligned_start).unwrap_or(usize::MAX);
+    if aligned_len == 0 || aligned_len > MAX_READ {
+        return Ok(None);
+    }
+    let before = (offset - aligned_start) as usize;
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(vec![0; MAX_READ + SECTOR]);
+    }
+    BUFFER.with_borrow_mut(|buffer| {
+        let skip = buffer.as_ptr().align_offset(SECTOR);
+        let aligned = &mut buffer[skip..skip + aligned_len];
+        let mut done = 0usize;
+        while done < aligned_len {
+            match file.seek_read(&mut aligned[done..], aligned_start + done as u64) {
+                Ok(0) => return Ok(None),
+                Ok(n) if n % SECTOR == 0 || done + n == aligned_len => done += n,
+                Ok(_) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        out.copy_from_slice(&aligned[before..before + out.len()]);
+        Ok(Some(out.len()))
+    })
 }
 
 /// A number for this thread, stable for its lifetime.
