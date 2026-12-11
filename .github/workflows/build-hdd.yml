@@ -15,6 +15,9 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
+env:
+  CARGO_TERM_COLOR: always
+
 permissions:
   contents: read
 
@@ -36,7 +39,7 @@ jobs:
       - name: Install DirectX Shader Compiler
         shell: pwsh
         run: |
-          winget install --id Microsoft.DirectX.ShaderCompiler --exact --silent --accept-package-agreements --accept-source-agreements
+          winget install --id Microsoft.DirectX.ShaderCompiler --exact --architecture x64 --silent --accept-package-agreements --accept-source-agreements
           $candidates = @(
             "$env:ProgramFiles\Windows Kits\10\bin",
             "$env:LOCALAPPDATA\Microsoft\WinGet\Packages",
@@ -45,7 +48,56 @@ jobs:
           $dxc = $null
           foreach ($root in $candidates) {
             if (Test-Path $root) {
-              $found = Get-ChildItem -Path $root -Filter dxc.exe -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              $found = Get-ChildItem -Path $root -Filter dxc.exe -File -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } | Select-Object -First 1
+              if ($found) { $dxc = $found; break }
+            }
+          }
+          if (-not $dxc) { throw "x64 dxc.exe was not found after installing the DirectX Shader Compiler." }
+          $dxc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "Using DXC at $($dxc.FullName)"
+          & $dxc.FullName --version
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          where.exe dxc
+
+      - name: Build release executable
+        run: cargo build --release -p larp --target x86_64-pc-windows-msvc
+
+      - name: Package executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package\bin | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\larp.exe package\bin\larp.exe
+          @"
+          LARP AMD - HDD storage optimization build
+
+          Branch: hdd-storage-optimizations
+          Commit: $env:GITHUB_SHA
+
+          Install:
+          1. Download and extract this ZIP.
+          2. Copy bin\larp.exe into the bin folder of your existing LARP AMD release,
+             replacing the original larp.exe.
+          3. Keep the other files from your existing release unchanged.
+
+          This artifact contains the rebuilt executable only, not game files or a
+          complete standalone LARP distribution.
+          "@ | Set-Content package\README.txt
+          Compress-Archive -Path package\* -DestinationPath larp-amd-hdd-build.zip -Force
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-amd-hdd-build
+          path: larp-amd-hdd-build.zip
+          if-no-files-found: error
+          retention-days: 30
+ } | Select-Object -First 1
               if ($found) { $dxc = $found; break }
             }
           }
