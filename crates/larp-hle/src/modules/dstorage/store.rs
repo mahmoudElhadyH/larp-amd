@@ -48,7 +48,7 @@ pub(crate) fn check() -> bool {
 
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
 /// The layout of the two files.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// Magic and identity.
 const HEADER: u64 = 48;
 const KEY: usize = 48;
@@ -551,6 +551,38 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     if request.options & BCPACK == 0 {
         return None;
     }
+    wanted_file(request, file)
+}
+
+/// Optional raw-HDD stream cache. Only small, untransformed file reads are
+/// eligible; the persistent store directory should be on an SSD for benefit.
+pub(crate) fn raw_wanted<'a>(
+    request: &Request,
+    file: Option<&'a FileId>,
+    is_hdd: bool,
+) -> Option<Wanted<'a>> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_RAW_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    });
+    if !enabled
+        || !is_hdd
+        || request.options & (ZLIB | BCPACK) != 0
+        || request.source_size == 0
+        || request.source_size > 256 * 1024
+        || request.source_size > request.destination_size
+    {
+        return None;
+    }
+    let mut raw = *request;
+    // Raw entries store only source bytes, independent of destination padding.
+    raw.destination_size = raw.source_size;
+    wanted_file(&raw, file)
+}
+
+fn wanted_file<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
     match STATE.load(Acquire) {
         LOADING | READY => {}
         _ => return None,
