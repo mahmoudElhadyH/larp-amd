@@ -1963,13 +1963,14 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let instance = unsafe { &*request.source.cast::<Instance<File>>() };
-    let file = instance.state.files.for_thread();
+    let files = &instance.state.files;
+    let file = files.for_thread();
     let is_hdd = hdd_storage_mode(&instance.state);
     if !is_hdd {
         let _permit = file_read_limit(false).map(FileReadLimit::acquire);
         let mut done = 0;
         while done < out.len() {
-            match file.seek_read(&mut out[done..], request.offset + done as u64) {
+            match files.read_at(&mut out[done..], request.offset + done as u64, false) {
                 Ok(0) => return Err(END_OF_FILE),
                 Ok(n) => done += n,
                 Err(error) => return Err(from_win32(&error)),
@@ -1998,7 +1999,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             }
         } else {
             let _permit = file_read_limit(true).map(FileReadLimit::acquire);
-            file.seek_read(chunk, offset)
+            files.read_at(chunk, offset, true)
         };
         drop(_hdd);
         match result {
