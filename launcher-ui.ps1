@@ -45,7 +45,7 @@ if (Test-Path $profilePath) {
         <TextBlock x:Name="Brand" Text="LARP  /  HYDRA CONTROL" FontSize="13" Foreground="#65D6C4" FontWeight="Bold"/>
         <TextBlock x:Name="MainTitle" Text="Game launcher" FontSize="34" FontWeight="Bold" Margin="0,5,0,2"/>
         <TextBlock x:Name="Subtitle" Text="HDD streaming • SSD cache • intelligent storage profile" FontSize="14" Foreground="#91A2BF"/>
-        <TextBlock Text="Created by Mahmoud Abdelhady Mahmoud" Foreground="#65D6C4" FontSize="12" Margin="0,8,0,0"/>
+        <TextBlock x:Name="CreatorCredit" Text="Created by Mahmoud Abdelhady Mahmoud" Foreground="#65D6C4" FontSize="12" Margin="0,8,0,0"/>
       </StackPanel>
       <StackPanel Grid.Column="1" VerticalAlignment="Top" Width="130">
         <TextBlock x:Name="LanguageLabel" Text="LANGUAGE" FontSize="11" Foreground="#91A2BF" Margin="0,0,0,5"/>
@@ -98,7 +98,7 @@ if (Test-Path $profilePath) {
 '@
 $reader = New-Object System.Xml.XmlNodeReader $xaml
 $window = [Windows.Markup.XamlReader]::Load($reader)
-foreach ($name in 'CacheDir','Browse','CacheSize','IoMode','ReadAhead','RawCache','Status','Launch','OpenFolder','Language','Brand','MainTitle','Subtitle','LanguageLabel','StorageHeader','CacheLocationLabel','CacheSizeLabel','IoLabel','ReadAheadLabel','SystemHeader','ReadyTitle','FeaturesHeader','Feature1','Feature2','Feature3','Feature4','Feature5','CacheHint','FooterBrand','FooterNote') {
+foreach ($name in 'CacheDir','Browse','CacheSize','IoMode','ReadAhead','RawCache','Status','Launch','OpenFolder','Language','Brand','MainTitle','Subtitle','LanguageLabel','StorageHeader','CacheLocationLabel','CacheSizeLabel','IoLabel','ReadAheadLabel','SystemHeader','ReadyTitle','FeaturesHeader','Feature1','Feature2','Feature3','Feature4','Feature5','CacheHint','FooterBrand','FooterNote','CreatorCredit') {
   Set-Variable -Name $name -Value $window.FindName($name) -Scope Script
 }
 $CacheDir.Text = [string]$defaults.CacheDir
@@ -113,6 +113,7 @@ function Set-LauncherLanguage([string]$LanguageCode) {
   $window.FlowDirection = if ($ar) { [System.Windows.FlowDirection]::RightToLeft } else { [System.Windows.FlowDirection]::LeftToRight }
   $window.Language = [System.Windows.Markup.XmlLanguage]::GetLanguage($(if ($ar) {'ar-EG'} else {'en-US'}))
   if ($ar) {
+    $CreatorCredit.Text='إعداد وتطوير: محمود عبدالهادي محمود'
     $Brand.Text='LARP  /  HYDRA CONTROL'; $MainTitle.Text='مشغّل اللعبة'
     $Subtitle.Text='بث الملفات من HDD • كاش SSD • إعدادات تخزين ذكية'
     $LanguageLabel.Text='اللغة'; $StorageHeader.Text='إعدادات التخزين'
@@ -132,6 +133,7 @@ function Set-LauncherLanguage([string]$LanguageCode) {
     $Launch.Content='▶   تشغيل LARP'; $OpenFolder.Content='فتح مجلد الكاش'
     $FooterBrand.Text='LARP AMD  •  إصدار HYDRA للتخزين'; $FooterNote.Text='الإعدادات محفوظة محليًا'
   } else {
+    $CreatorCredit.Text='Created by Mahmoud Abdelhady Mahmoud'
     $Brand.Text='LARP  /  HYDRA CONTROL'; $MainTitle.Text='Game launcher'
     $Subtitle.Text='HDD streaming • SSD cache • intelligent storage profile'
     $LanguageLabel.Text='LANGUAGE'; $StorageHeader.Text='STORAGE PROFILE'
