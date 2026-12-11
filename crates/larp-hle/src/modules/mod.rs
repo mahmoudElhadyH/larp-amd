@@ -10,6 +10,7 @@
 
 pub mod apu;
 pub mod audio;
+pub mod bcpack_cache;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;

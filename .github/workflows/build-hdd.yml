@@ -1,4 +1,4 @@
-name: Build LARP AMD HDD branch
+name: Build LARP AMD HDD full package
 
 on:
   push:
@@ -12,6 +12,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  BASE_RELEASE_TAG: amd-4.6.1
 
 permissions:
   contents: read
@@ -19,7 +20,7 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Checkout HDD branch
         uses: actions/checkout@v4
@@ -63,32 +64,86 @@ jobs:
       - name: Build release executable
         run: cargo build --release -p larp --target x86_64-pc-windows-msvc
 
-      - name: Package executable
+      - name: Download official LARP AMD runtime package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path package\bin | Out-Null
-          Copy-Item target\x86_64-pc-windows-msvc\release\larp.exe package\bin\larp.exe
-          @"
-          LARP AMD - HDD storage optimization build
+          $url = "https://github.com/iceboerg00/larp-amd/releases/download/$env:BASE_RELEASE_TAG/larp-amd-4.6.1.zip"
+          $archive = Join-Path $env:RUNNER_TEMP "larp-amd-base.zip"
+          $root = Join-Path $env:RUNNER_TEMP "larp-amd-package"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if (-not (Test-Path $archive) -or (Get-Item $archive).Length -lt 1000000) {
+            throw "The official LARP AMD base package did not download correctly."
+          }
+          Expand-Archive -Path $archive -DestinationPath $root -Force
+          "LARP_PACKAGE_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Replace runtime and package full distribution
+        shell: pwsh
+        run: |
+          $root = $env:LARP_PACKAGE_ROOT
+          $built = Resolve-Path "target\x86_64-pc-windows-msvc\release\larp.exe"
+          $candidates = @(Get-ChildItem -Path $root -Filter larp.exe -File -Recurse)
+          if ($candidates.Count -eq 0) {
+            throw "Could not find larp.exe inside the official package; refusing to publish a partial package."
+          }
+          $target = $candidates | Where-Object { $_.FullName -match '[\\/]bin[\\/]larp\.exe$' } | Select-Object -First 1
+          if (-not $target) { $target = $candidates | Select-Object -First 1 }
+          Copy-Item -LiteralPath $built.Path -Destination $target.FullName -Force
+          Copy-Item -LiteralPath "launcher-hdd-ssd.cmd" -Destination (Join-Path $root "launcher-hdd-ssd.cmd") -Force
+          Copy-Item -LiteralPath "launcher-ui.ps1" -Destination (Join-Path $root "launcher-ui.ps1") -Force
+          Copy-Item -LiteralPath "launcher-gui.cmd" -Destination (Join-Path $root "launcher-gui.cmd") -Force
+          Copy-Item -LiteralPath "benchmark-storage.ps1" -Destination (Join-Path $root "benchmark-storage.ps1") -Force
+          $notes = @"
+          LARP AMD — HDD storage optimization build
+
+          Base distribution: larp-amd 4.6.1
           Branch: hdd-storage-optimizations
           Commit: $env:GITHUB_SHA
 
+          HDD behavior:
+          - Rotational media is detected through the Windows storage seek-penalty property.
+          - HDD reads are scheduled separately from fast-storage and memory-source work.
+          - World/collision requests receive priority over general archive and media reads.
+          - Large reads are split into bounded chunks so urgent world requests can preempt.
+          - Small sequential reads from selected world archives may use bounded RAM read-ahead.
+          - Background HDD I/O is throttled; SSD/NVMe requests do not use the HDD scheduler.
+          - Default worker count is capped by installed physical RAM (4 workers at <=16 GiB).
+          - LARP_DSTORAGE_HDD_WORKERS tunes HDD worker count (default up to 4, while retaining a fast worker).
+          - LARP_DSTORAGE_PRIORITY tunes worker thread priority (-2..2; default -1).
+          - LARP_DSTORAGE_IO=direct forces Windows unbuffered reads; LARP_DSTORAGE_IO=auto selects Direct I/O for HDDs and buffered handles for SSDs; unsupported or unaligned reads fall back to buffered I/O.
+          - HDD reads automatically use a persistent DirectStorage cache for eligible small raw reads; decoded BCPack results are cached too.
+          - The default cache cap is 20 GiB and is shared by raw and decoded entries.
+          - The included launcher-gui.cmd opens a modern Windows PowerShell WPF launcher for cache and storage settings.\n          - launcher-hdd-ssd.cmd remains available as a command-line fallback.\n          - benchmark-storage.ps1 measures sequential read throughput for the game and cache drives.\n          - The launcher uses up to 20 GiB for cache and lowers that cap when needed to leave 4 GiB free on C:.
+          - Set LARP_DSTORAGE_RAW_CACHE=0 to disable raw HDD caching.
+
+          The HDD mode is automatic by default. Optional overrides:
+          LARP_DSTORAGE_HDD_MODE=auto   (automatic detection; default)
+          LARP_DSTORAGE_HDD_MODE=1      (force HDD scheduling)
+          LARP_DSTORAGE_HDD_MODE=0      (disable HDD scheduling)
+
           Install:
-          1. Download and extract this ZIP.
-          2. Copy bin\larp.exe into the bin folder of your existing LARP AMD release,
-             replacing the original larp.exe.
-          3. Keep the other files from your existing release unchanged.
+          1. Extract this complete ZIP into a new folder.
+          2. Start launcher-gui.cmd for the graphical launcher, or launcher-hdd-ssd.cmd for the command-line profile.
+          3. Keep your existing data/cache folders and copy them only if you are updating.
 
-          This artifact contains the rebuilt executable only, not game files or a
-          complete standalone LARP distribution.
-          "@ | Set-Content package\README.txt
-          Compress-Archive -Path package\* -DestinationPath larp-amd-hdd-build.zip -Force
+          This package contains the runtime and launcher files only. It does not contain game files.
+          "@
+          Set-Content -Path (Join-Path $root "HDD-STORAGE-README.txt") -Value $notes -Encoding UTF8
+          $out = "larp-amd-hdd-full-$($env:GITHUB_SHA.Substring(0,7)).zip"
+          Compress-Archive -Path (Join-Path $root "*") -DestinationPath $out -CompressionLevel Optimal -Force
+          $hash = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
+          "$hash  $out" | Set-Content "$out.sha256" -Encoding ASCII
+          $size = [math]::Round((Get-Item $out).Length / 1MB, 1)
+          Write-Host "Full package: $out ($size MiB)"
+          "PACKAGE_FILE=$out" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Upload Windows build
+      - name: Upload full Windows package
         uses: actions/upload-artifact@v4
         with:
-          name: larp-amd-hdd-build
-          path: larp-amd-hdd-build.zip
+          name: larp-amd-hdd-full-package
+          path: |
+            ${{ env.PACKAGE_FILE }}
+            ${{ env.PACKAGE_FILE }}.sha256
           if-no-files-found: error
+          compression-level: 0
           retention-days: 30

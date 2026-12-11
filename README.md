@@ -81,3 +81,12 @@ Copy `target\release\larp.exe` into the `bin\` folder of a release package. Ever
 - Everyone whose pull requests are in larp-amd: see the [contributors](https://github.com/iceboerg00/larp-amd/graphs/contributors) and each release's notes.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+
+
+## HDD storage optimization build
+
+This fork's `hdd-storage-optimizations` branch adds an automatic rotational-drive path to DirectStorage. It detects Windows' seek-penalty property, prioritizes world/collision data over media/background traffic, uses bounded read chunks and selective RAM read-ahead, and limits background HDD traffic. SSD/NVMe requests remain on the fast path.
+
+The complete build package is based on the official larp-amd 4.6.1 distribution with the rebuilt `bin/larp.exe` substituted. See `HDD-STORAGE-README.txt` inside the package. Automatic HDD detection is the default; `LARP_DSTORAGE_HDD_MODE=1` and `=0` are available as overrides.
+
+**Validation note:** a Windows release build has passed in GitHub Actions. Runtime performance still needs A/B testing on a real HDD and SSD; no FPS or loading-time improvement is claimed until measured.

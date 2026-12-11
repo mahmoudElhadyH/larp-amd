@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -156,9 +156,17 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     }
     tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let first = unsafe { std::fs::File::from_raw_handle(handle) };
+    let id = store::FileId::of(&name, &first);
+    let detected_hdd = detect_rotational_hdd(&first);
+    // Unknown storage is treated conservatively as HDD to avoid seek storms.
+    let is_hdd = detected_hdd.unwrap_or(true);
+    tracing::info!(path = name, is_hdd, detection_known = detected_hdd.is_some(), "dstorage: storage device type detected");
+    let files = Files::new(first);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File {
+        files, cache_id: NEXT_HDD_FILE_ID.fetch_add(1, Ordering::Relaxed),
+        is_hdd, path: name.into(), id,
+    });
     put(out, file)
 }
 
@@ -237,13 +245,17 @@ fn staging_override() -> Option<u64> {
             .or_else(|_| std::env::var("DARNER_DSTORAGE_STAGING_MB"))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|mb| mb.clamp(16, 512) << 20)
+            .filter(|mb| *mb != 0)
+            .map(|mb| mb.clamp(32, 2048) << 20)
     })
 }
 
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    // Match Hydra: keep at least 256 MiB available for in-flight compressed
+    // requests; the title normally asks for only 32 MiB. An explicit override
+    // can raise or lower this floor (32..=2048 MiB).
+    let effective = u64::from(size).max(staging_override().unwrap_or(STAGING));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -282,8 +294,340 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+
+/// Query the Windows storage stack for the device's seek-penalty property.
+/// A positive result identifies a rotational HDD; a negative result is SSD
+/// or other non-rotational storage. Unknown devices conservatively fall back
+/// to the fixed-drive type.
+fn detect_rotational_hdd(file: &std::fs::File) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFinalPathNameByHandleW, GetVolumePathNameW,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+    const PROPERTY_STANDARD_QUERY: u32 = 0;
+
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional_parameters: [u8; 1],
+    }
+    #[repr(C)]
+    struct StorageDeviceSeekPenaltyDescriptor {
+        version: u32,
+        size: u32,
+        incurs_seek_penalty: u8,
+        _padding: [u8; 3],
+    }
+
+    let mut final_path = [0u16; 1024];
+    let length = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle() as _, final_path.as_mut_ptr(), final_path.len() as u32, 0)
+    };
+    if length == 0 || length as usize >= final_path.len() {
+        return None;
+    }
+    let mut volume_root = [0u16; 1024];
+    let ok = unsafe {
+        GetVolumePathNameW(final_path.as_ptr(), volume_root.as_mut_ptr(), volume_root.len() as u32)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let root_len = volume_root.iter().position(|c| *c == 0).unwrap_or(volume_root.len());
+    let root = String::from_utf16_lossy(&volume_root[..root_len]);
+    let device = if let Some(path) = root.strip_prefix("\\\\?\\") {
+        format!("\\\\.\\{}", path.trim_end_matches('\\'))
+    } else if root.as_bytes().get(1) == Some(&b':') {
+        format!("\\\\.\\{}", &root[..2])
+    } else {
+        // Network and unusual volume paths cannot be mapped reliably here.
+        return None;
+    };
+    let device_wide: Vec<u16> = device.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(device_wide.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+    };
+    if handle as isize == -1 {
+        return None;
+    }
+
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional_parameters: [0],
+    };
+    let mut descriptor = StorageDeviceSeekPenaltyDescriptor {
+        version: 0, size: 0, incurs_seek_penalty: 0, _padding: [0; 3],
+    };
+    let mut returned = 0u32;
+    let queried = unsafe {
+        DeviceIoControl(handle, IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const StoragePropertyQuery).cast(), std::mem::size_of::<StoragePropertyQuery>() as u32,
+            (&mut descriptor as *mut StorageDeviceSeekPenaltyDescriptor).cast(),
+            std::mem::size_of::<StorageDeviceSeekPenaltyDescriptor>() as u32,
+            &mut returned, std::ptr::null_mut())
+    };
+    unsafe { CloseHandle(handle); }
+    (queried != 0).then_some(descriptor.incurs_seek_penalty != 0)
+}
+
+static NEXT_HDD_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// File handles used by DirectStorage workers. A separate handle per worker
+/// avoids serializing unrelated reads through one synchronous Windows handle.
+/// Windows file-read strategy, matching Hydra's four selectable modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Io {
+    One,
+    Handles,
+    Overlapped,
+    Direct,
+    /// Select direct unbuffered reads for HDDs and buffered per-worker handles for SSDs.
+    Auto,
+}
+
+impl Io {
+    fn chosen() -> Self {
+        static CHOSEN: OnceLock<Io> = OnceLock::new();
+        *CHOSEN.get_or_init(|| {
+            let value = std::env::var("LARP_DSTORAGE_IO").unwrap_or_default();
+            let io = match value.trim().to_ascii_lowercase().as_str() {
+                "one" => Io::One,
+                "overlapped" => Io::Overlapped,
+                "direct" => Io::Direct,
+                "auto" | "" => Io::Auto,
+                "handles" => Io::Handles,
+                other => {
+                    tracing::warn!(value = other, "dstorage: invalid LARP_DSTORAGE_IO; using handles");
+                    Io::Handles
+                }
+            };
+            tracing::info!(?io, "dstorage: file I/O strategy (LARP_DSTORAGE_IO)");
+            io
+        })
+    }
+}
+
+struct Files {
+    first: std::fs::File,
+    others: Box<[OnceLock<Option<std::fs::File>>]>,
+    direct_others: Box<[OnceLock<Option<std::fs::File>>]>,
+    io: Io,
+}
+
+impl Files {
+    fn new(first: std::fs::File) -> Self {
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let io = Io::chosen();
+        let handles = match io {
+            Io::One => 0,
+            Io::Overlapped => 1,
+            Io::Handles | Io::Direct | Io::Auto => workers,
+        };
+        tracing::debug!(?io, handles, "dstorage: file handles initialized");
+        Self {
+            first,
+            others: (0..handles).map(|_| OnceLock::new()).collect(),
+            direct_others: (0..if matches!(io, Io::Direct | Io::Auto) { workers } else { 0 })
+                .map(|_| OnceLock::new()).collect(),
+            io,
+        }
+    }
+
+    fn for_thread(&self) -> &std::fs::File {
+        if self.others.is_empty() {
+            return &self.first;
+        }
+        let index = if self.io == Io::Overlapped { 0 } else { this_thread() % self.others.len() };
+        self.others[index]
+            .get_or_init(|| reopen_with_flags(&self.first, if self.io == Io::Overlapped { FILE_FLAG_OVERLAPPED } else { 0 }))
+            .as_ref()
+            .unwrap_or(&self.first)
+    }
+
+    fn read_at(&self, out: &mut [u8], offset: u64, is_hdd: bool) -> std::io::Result<usize> {
+        match self.io {
+            Io::One => self.first.seek_read(out, offset),
+            Io::Handles => self.for_thread().seek_read(out, offset),
+            Io::Overlapped => read_overlapped(self.for_thread(), out, offset),
+            Io::Direct | Io::Auto if is_hdd => {
+                let index = this_thread() % self.direct_others.len();
+                let direct = self.direct_others[index]
+                    .get_or_init(|| reopen_with_flags(&self.first, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING));
+                if let Some(file) = direct.as_ref() {
+                    match read_direct(file, out, offset) {
+                        Ok(Some(n)) => return Ok(n),
+                        Ok(None) => {}
+                        Err(error) => {
+                            static WARNED: AtomicBool = AtomicBool::new(false);
+                            if !WARNED.swap(true, Ordering::Relaxed) {
+                                tracing::warn!(%error, "dstorage: direct I/O failed; falling back to buffered overlapped reads");
+                            }
+                        }
+                    }
+                }
+                read_overlapped(self.for_thread(), out, offset)
+            }
+            Io::Direct | Io::Auto => self.for_thread().seek_read(out, offset),
+        }
+    }
+}
+
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+
+/// Opens a per-worker handle with Windows unbuffered + overlapped I/O.
+fn reopen_with_flags(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+
+    // SAFETY: the original handle is owned by Files and remains open.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, flags) };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, "dstorage: direct-I/O handle unavailable; using buffered reads");
+        return None;
+    }
+    // SAFETY: this is a newly opened handle owned by this File.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// Issue one overlapped Windows read and wait for its completion. Each worker
+/// owns a thread-local event; the buffer and OVERLAPPED stay alive until done.
+fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    struct Event(HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) { unsafe { CloseHandle(self.0) }; }
+    }
+    thread_local! {
+        static DONE: Event = Event(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+    }
+    DONE.with(|done| {
+        if done.0.is_null() { return Err(std::io::Error::last_os_error()); }
+        let mut overlapped = OVERLAPPED { hEvent: done.0, ..Default::default() };
+        overlapped.Anonymous.Anonymous.Offset = offset as u32;
+        overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        let len = out.len().min(1 << 30) as u32;
+        let mut n = 0u32;
+        let mut ok = unsafe {
+            ReadFile(file.as_raw_handle(), out.as_mut_ptr(), len, std::ptr::null_mut(), &mut overlapped)
+        } != 0;
+        let mut error = std::io::Error::last_os_error();
+        if ok || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+            ok = unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut n, 1) } != 0;
+            error = std::io::Error::last_os_error();
+        }
+        match error.raw_os_error() {
+            _ if ok => Ok(n as usize),
+            Some(code) if code == ERROR_HANDLE_EOF as i32 => Ok(0),
+            _ => Err(error),
+        }
+    })
+}
+
+/// Reads a sector-aligned span through a FILE_FLAG_NO_BUFFERING handle.
+/// Returns None for unaligned EOF tails or requests too large for the bounded
+/// scratch buffer; the caller then retries through the normal cached handle.
+fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<Option<usize>> {
+    const SECTOR: usize = 4096;
+    const MAX_READ: usize = 1 << 20;
+    if out.is_empty() {
+        return Ok(Some(0));
+    }
+    let end = offset.checked_add(out.len() as u64).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "direct read range overflow")
+    })?;
+    let file_len = file.metadata()?.len();
+    if end > file_len {
+        return Ok(None);
+    }
+    let sector = SECTOR as u64;
+    let aligned_start = offset & !(sector - 1);
+    let aligned_end = end.checked_add(sector - 1).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "direct read alignment overflow")
+    })? & !(sector - 1);
+    if aligned_end > file_len {
+        return Ok(None);
+    }
+    let aligned_len = usize::try_from(aligned_end - aligned_start).unwrap_or(usize::MAX);
+    if aligned_len == 0 || aligned_len > MAX_READ {
+        return Ok(None);
+    }
+    let before = (offset - aligned_start) as usize;
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(vec![0; MAX_READ + SECTOR]);
+    }
+    BUFFER.with_borrow_mut(|buffer| {
+        let skip = buffer.as_ptr().align_offset(SECTOR);
+        let aligned = &mut buffer[skip..skip + aligned_len];
+        let mut done = 0usize;
+        while done < aligned_len {
+            match read_overlapped(file, &mut aligned[done..], aligned_start + done as u64) {
+                Ok(0) => return Ok(None),
+                Ok(n) if n % SECTOR == 0 || done + n == aligned_len => done += n,
+                Ok(_) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        out.copy_from_slice(&aligned[before..before + out.len()]);
+        Ok(Some(out.len()))
+    })
+}
+
+/// A number for this thread, stable for its lifetime.
+fn this_thread() -> usize {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    thread_local! {
+        static NUMBER: usize = NEXT.fetch_add(1, Ordering::Relaxed) as usize;
+    }
+    NUMBER.with(|number| *number)
+}
+
+/// Opens another read handle to the same file; falls back to the original
+/// handle if Windows refuses the reopen.
+fn reopen(file: &std::fs::File) -> Option<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+
+    // SAFETY: the original handle is owned by Files and remains open.
+    let handle = unsafe {
+        ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0)
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "dstorage: could not open a per-worker file handle; using the original handle"
+        );
+        return None;
+    }
+    // SAFETY: this is a newly opened handle owned by this File.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
 struct File {
-    file: std::fs::File,
+    files: Files,
+    /// Unique for this open handle; prevents cache aliasing after allocator reuse.
+    cache_id: u64,
+    /// Whether Windows reports rotational seek penalty for this file's volume.
+    is_hdd: bool,
+    /// Original title path, used only to classify storage requests.
+    path: Box<str>,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -360,7 +704,7 @@ struct Scheduler {
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
-const STAGING: u64 = 32 << 20;
+const STAGING: u64 = 256 << 20;
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -373,6 +717,11 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// HDD background admission is enforced before a worker is occupied.
+    hdd_background_running: usize,
+    hdd_background_window_start: std::time::Instant,
+    hdd_background_bytes: u64,
+    hdd_background_throttled: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -414,11 +763,74 @@ struct Job {
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
+    hdd_background: bool,
     queued: Stamp,
 }
 
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
+
+#[derive(Clone, Copy)]
+enum WorkerKind {
+    Any,
+    Fast,
+    Hdd,
+}
+
+fn request_is_hdd(request: &Request) -> bool {
+    if request.options & MEMORY_SOURCE != 0 { return false; }
+    // SAFETY: file requests point to an Instance<File> created by open_file.
+    let file = unsafe { &*request.source.cast::<Instance<File>>() };
+    hdd_storage_mode(&file.state)
+}
+
+fn worker_accepts(request: &Request, worker: WorkerKind) -> bool {
+    match worker {
+        WorkerKind::Any => true,
+        WorkerKind::Fast => !request_is_hdd(request),
+        WorkerKind::Hdd => request_is_hdd(request),
+    }
+}
+
+/// Read physical RAM so the default worker pool does not compete with
+/// the game's renderer and asset decompression for memory bandwidth.
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        // SAFETY: MEMORYSTATUSEX is a plain Win32 POD struct.
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: dwLength is initialized and Windows fills the structure.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0)
+        .then_some(mem.ullTotalPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+/// Hydra's conservative physical-RAM tiers for the default worker count.
+/// Explicit LARP_DSTORAGE_WORKERS remains an intentional user override.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+fn dstorage_worker_priority() -> i32 {
+    std::env::var("LARP_DSTORAGE_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(-1, |p| p.clamp(-2, 2))
+}
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
@@ -436,6 +848,10 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
+                    hdd_background_running: 0,
+                    hdd_background_window_start: std::time::Instant::now(),
+                    hdd_background_bytes: 0,
+                    hdd_background_throttled: false,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -447,21 +863,75 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let ram_gib = total_ram_gib();
+        let ram_cap = memory_cap(ram_gib);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
-        let started = (0..workers)
-            .filter(|i| {
+            .unwrap_or(default_workers.min(ram_cap).max(1));
+        let priority = dstorage_worker_priority();
+        let mut started = 0usize;
+        let mut hdd_started = 0usize;
+        let mut fast_started = 0usize;
+        if workers == 1 {
+            started += usize::from(
                 std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
-                    .is_ok()
-            })
-            .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+                    .name("dstorage any".into())
+                    .spawn(move || work(scheduler, WorkerKind::Any, priority))
+                    .is_ok(),
+            );
+        } else {
+            // Match Hydra's small-memory worker budget more closely: allow up
+            // to four HDD jobs to overlap disk waits with CPU decompression,
+            // while the HDD arbiter still serializes physical seeks. Keep at
+            // least one worker for fast-storage and memory-source requests.
+            // LARP_DSTORAGE_HDD_WORKERS can tune this for slower/faster CPUs.
+            let default_hdd_workers = workers.saturating_sub(1).min(4).max(1);
+            let hdd_target = std::env::var("LARP_DSTORAGE_HDD_WORKERS")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .map(|count| count.clamp(1, workers.saturating_sub(1).max(1)))
+                .unwrap_or(default_hdd_workers);
+            for i in 0..hdd_target {
+                hdd_started += usize::from(
+                    std::thread::Builder::new()
+                        .name(format!("dstorage hdd {i}"))
+                        .spawn(move || work(scheduler, WorkerKind::Hdd, priority))
+                        .is_ok(),
+                );
+            }
+            if hdd_started == 0 {
+                // Preserve HDD handling if dedicated thread creation fails.
+                started += usize::from(
+                    std::thread::Builder::new()
+                        .name("dstorage fallback".into())
+                        .spawn(move || work(scheduler, WorkerKind::Any, priority))
+                        .is_ok(),
+                );
+                for i in 0..workers.saturating_sub(1) {
+                    fast_started += usize::from(
+                        std::thread::Builder::new()
+                            .name(format!("dstorage fast {i}"))
+                            .spawn(move || work(scheduler, WorkerKind::Fast, priority))
+                            .is_ok(),
+                    );
+                }
+            } else {
+                tracing::info!(workers, ram_gib = ?ram_gib, ram_cap, priority, hdd_workers = hdd_target, "dstorage: worker pool configured (LARP_DSTORAGE_WORKERS, LARP_DSTORAGE_PRIORITY)");
+                for i in 0..workers.saturating_sub(hdd_started) {
+                    fast_started += usize::from(
+                        std::thread::Builder::new()
+                            .name(format!("dstorage fast {i}"))
+                            .spawn(move || work(scheduler, WorkerKind::Fast, priority))
+                            .is_ok(),
+                    );
+                }
+            }
+            started += hdd_started + fast_started;
+        }
+        tracing::debug!(workers = started, hdd_workers = hdd_started, fast_workers = fast_started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -494,11 +964,26 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, worker: WorkerKind, priority: i32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        // Keep storage workers below the game thread by default; allow tuning
+        // from -2 (lowest) to 2 (highest) for measured CPU-bound workloads.
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        let Some(mut job) = lanes.start(worker) else {
+            if std::mem::take(&mut lanes.hdd_background_throttled) {
+                let (next, _) = scheduler.work.wait_timeout(
+                    lanes,
+                    std::time::Duration::from_millis(5),
+                ).unwrap_or_else(|e| e.into_inner());
+                lanes = next;
+            } else {
+                lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            }
             continue;
         };
         drop(lanes);
@@ -516,26 +1001,89 @@ fn work(scheduler: &'static Scheduler) {
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
+        if std::mem::take(&mut lanes.starved) || job.hdd_background {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
     }
 }
 
+
+/// Combines the queue's declared priority with the archive's HDD priority.
+fn hdd_effective_class(request: &Request, queue_class: usize) -> u8 {
+    if request.options & MEMORY_SOURCE != 0 {
+        return 3;
+    }
+    // SAFETY: file requests point to an Instance<File> created by open_file.
+    let file = unsafe { &*request.source.cast::<Instance<File>>() };
+    if !hdd_storage_mode(&file.state) {
+        return queue_class.min(2) as u8;
+    }
+    let file_class = hdd_request_class(&file.state.path);
+    if queue_class == 2 { file_class } else { file_class.max(queue_class as u8) }
+}
+
 impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
-    fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+    fn start(&mut self, worker: WorkerKind) -> Option<Job> {
+        // Hydra-style Soft admission: keep at most one background HDD request
+        // occupying the storage pool and cap its admitted bytes to 8 MiB/50 ms.
+        // A single request larger than the budget is allowed when the window is
+        // otherwise empty, matching the previous gate's progress guarantee.
+        if self.hdd_background_window_start.elapsed() >= std::time::Duration::from_millis(50) {
+            self.hdd_background_window_start = std::time::Instant::now();
+            self.hdd_background_bytes = 0;
+        }
+        let background_capacity = self.hdd_background_running == 0;
+        let background_budget_waiting = self.hdd_background_running == 0
+            && self.lanes.values().any(|lane| {
+                lane.reads.front().is_some_and(|entry| {
+                    worker_accepts(&entry.1, worker)
+                        && request_is_hdd(&entry.1)
+                        && hdd_effective_class(&entry.1, lane.class) < 2
+                        && self.hdd_background_bytes > 0
+                        && self.hdd_background_bytes.saturating_add(
+                            u64::from(entry.1.source_size.max(entry.1.destination_size)).max(1)
+                        ) > (8 << 20)
+                })
+            });
+        self.hdd_background_throttled = background_budget_waiting;
+        let busy = || self.lanes.iter().filter(|(_, lane)| {
+            lane.reads.front().is_some_and(|entry| {
+                if !worker_accepts(&entry.1, worker) { return false; }
+                let background = request_is_hdd(&entry.1)
+                    && hdd_effective_class(&entry.1, lane.class) < 2;
+                if !background { return true; }
+                let bytes = u64::from(entry.1.source_size.max(entry.1.destination_size)).max(1);
+                let budget_available = self.hdd_background_bytes == 0
+                    || self.hdd_background_bytes.saturating_add(bytes) <= (8 << 20);
+                background_capacity && budget_available
+            })
+        });
+        // File-aware priority is layered over the original weighted queue
+        // scheduler; equal-priority work retains the existing fairness rules.
+        let highest = busy().filter_map(|(_, lane)| {
+            let request = &lane.reads.front()?.1;
+            Some(hdd_effective_class(request, lane.class))
+        }).max()?;
+        let (_, class) = busy()
+            .filter(|(_, lane)| {
+                lane.reads.front().is_some_and(|r| hdd_effective_class(&r.1, lane.class) == highest)
+            })
+            .map(|(_, lane)| (self.clock[lane.class], lane.class))
+            .min()?;
         let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+            .filter(|(_, lane)| lane.class == class
+                && lane.reads.front().is_some_and(|r| hdd_effective_class(&r.1, lane.class) == highest))
+            .filter_map(|(&id, lane)| Some((lane.clock, lane.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let staging = staging_bytes(&lane.reads.front()?.1);
+        let front = &lane.reads.front()?.1;
+        let hdd_background = request_is_hdd(front) && hdd_effective_class(front, lane.class) < 2;
+        let background_bytes = u64::from(front.source_size.max(front.destination_size)).max(1);
+        let staging = staging_bytes(front);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             stats::refused();
@@ -544,6 +1092,10 @@ impl Lanes {
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
+        if hdd_background {
+            self.hdd_background_running += 1;
+            self.hdd_background_bytes = self.hdd_background_bytes.saturating_add(background_bytes);
+        }
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -555,12 +1107,16 @@ impl Lanes {
             request,
             into,
             staging,
+            hdd_background,
             queued,
         })
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        if job.hdd_background {
+            self.hdd_background_running = self.hdd_background_running.saturating_sub(1);
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
@@ -907,6 +1463,59 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+/// Whether raw HDD reads should use the persistent SSD stream cache.
+fn raw_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_RAW_CACHE")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+/// Maximum raw HDD read size admitted to the persistent SSD cache (1..=16 MiB).
+fn raw_cache_max_bytes() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_RAW_CACHE_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 16) * 1024 * 1024
+    })
+}
+
+/// Stable key for Hydra's bounded ring SSD cache. File identity includes the
+/// resolved archive basename, size and modification time; request identity
+/// includes the exact transform and source/destination ranges.
+fn hydra_cache_key(request: &Request) -> Option<super::bcpack_cache::CacheKey> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return None;
+    }
+    // SAFETY: file requests point to an Instance<File> created by open_file.
+    let file = unsafe { &*request.source.cast::<Instance<File>>() };
+    let file_id = super::bcpack_cache::file_cache_id(&file.state.files.first, &file.state.path);
+    if file_id == 0 { return None; }
+    let compressed = request.options & (ZLIB | BCPACK);
+    if compressed == 0 {
+        if !raw_cache_enabled() || !hdd_storage_mode(&file.state) || request.source_size == 0
+            || request.source_size as usize > raw_cache_max_bytes()
+            || request.source_size > request.destination_size { return None; }
+        return Some(super::bcpack_cache::CacheKey {
+            file_id, offset: request.offset, source_size: request.source_size,
+            dest_size: request.source_size, transform: 0, intermediate_size: 0,
+        });
+    }
+    Some(super::bcpack_cache::CacheKey {
+        file_id, offset: request.offset, source_size: request.source_size,
+        // The current larp-formats BCPack decoder has a single stable BC7
+        // dictionary interpretation; there is no WD1 fix toggle in this tree.
+        // Keep the transform key limited to the actual requested codecs.
+        dest_size: request.destination_size, transform: compressed as u32,
+        intermediate_size: if request.options & ZLIB != 0 { request.intermediate_size } else { 0 },
+    })
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -939,16 +1548,43 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        // A file read into a title address is the kernel's write, and the
-        // kernel does not fault into the GPU side's guard: a block guarded
-        // again between `kernel_write_begins` and the read (the guard over all
-        // the views of a page protects other views from other threads) made
-        // the read fail with ERROR_INVALID_USER_BUFFER, and the title stops
-        // at the failed request (runs amd-C and amd-C2, seconds after the
-        // world's first frame). It is read beside and copied in: our copy
-        // faults into the guard like the title's own writes.
+        // Optional persistent raw-HDD cache. The cache directory should live
+        // on SSD; misses still read the original archive and enqueue a bounded
+        // background store write without blocking the streaming worker.
+        let ring_cache = super::bcpack_cache::BcpackCache::global();
+        let ring_key = ring_cache.and_then(|_| hydra_cache_key(request));
+        if let (Some(cache), Some(key)) = (ring_cache, ring_key)
+            && let Some(entry) = cache.lookup(&key)
+        {
+            let mut missed = false;
+            let result = into_destination(request, into, size, |out| {
+                if let Some(n) = cache.try_read_entry(&key, entry, out) && n == size { Ok(n) }
+                else { missed = true; Err(E_PENDING) }
+            });
+            if !missed { result?; return Ok(Served::Stored); }
+        }
+        // The Hydra ring cache now owns raw HDD entries too; avoid duplicating
+        // every payload in the legacy append-only store.
+        let raw_wanted: Option<store::Wanted<'_>> = None;
+        if let Some(wanted) = &raw_wanted
+            && let Some(stored) = stats::timed(Phase::Store, || wanted.get())
+            && stored.bytes().len() == size
+        {
+            let bytes = stored.bytes();
+            stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out.copy_from_slice(bytes);
+                    Ok(size)
+                })
+            })?;
+            return Ok(Served::Stored);
+        }
+
+        // A file read into a title address is bounced through host memory:
+        // the copy faults into the guard like the title's own writes.
         let bounce = options & MEMORY_SOURCE == 0;
-        return stats::timed(Phase::Write, || {
+        let mut kept = None;
+        let result = stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
                     return read_into(request, out).map(|()| size);
@@ -956,16 +1592,41 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 let mut data = vec![0; size];
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
+                if let (Some(cache), Some(key)) = (ring_cache, ring_key) {
+                    cache.enqueue_write(key, &data);
+                }
+                if let Some(wanted) = &raw_wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&data));
+                }
                 Ok(size)
             })
-        })
-        .map(|()| Served::Plain)
-        .map_err(|hr| fail(hr, "copying"));
+        });
+        result.map_err(|hr| fail(hr, "copying"))?;
+        if let (Some(wanted), Some(kept)) = (raw_wanted, kept) {
+            wanted.put(kept);
+        }
+        return Ok(Served::Plain);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // Hydra's bounded ring cache evicts old ranges automatically instead of
+    // permanently stopping writes when the SSD cache reaches its cap.
+    let ring_cache = super::bcpack_cache::BcpackCache::global();
+    let ring_key = ring_cache.and_then(|_| hydra_cache_key(request));
+    if let (Some(cache), Some(key)) = (ring_cache, ring_key)
+        && let Some(entry) = cache.lookup(&key)
+    {
+        let mut missed = false;
+        let result = into_destination(request, into, size, |out| {
+            if let Some(n) = cache.try_read_entry(&key, entry, out) { Ok(n) }
+            else { missed = true; Err(E_PENDING) }
+        });
+        if !missed { result?; return Ok(Served::Stored); }
+    }
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    // The ring cache replaces the append-only decoded store for compressed
+    // requests; keeping both would double the SSD footprint.
+    let wanted: Option<store::Wanted<'_>> = None;
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
@@ -990,6 +1651,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
+            if let (Some(cache), Some(key)) = (ring_cache, ring_key) {
+                cache.enqueue_write(key, &out[..n]);
+            }
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1165,15 +1829,324 @@ impl Drop for FileReadPermit<'_> {
     }
 }
 
-fn file_read_limit() -> Option<&'static FileReadLimit> {
-    static LIMIT: OnceLock<Option<FileReadLimit>> = OnceLock::new();
-    LIMIT.get_or_init(|| {
-        let value = std::env::var("LARP_DSTORAGE_FILE_READS").ok()?;
-        let Ok(reads @ 1..=64) = value.trim().parse::<usize>() else {
-            tracing::warn!(%value, "dstorage: LARP_DSTORAGE_FILE_READS must be between 1 and 64");
-            return None;
+/// Opt-in HDD mode: serialize physical archive reads while leaving worker
+/// threads free to decode requests in parallel. This avoids seek thrashing on
+/// spinning disks without imposing the same limit on SSD users.
+fn hdd_storage_mode(file: &File) -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    let override_mode = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_HDD_MODE").ok().and_then(|value| {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "soft" => Some(true),
+                "0" | "off" | "false" => Some(false),
+                "auto" => None,
+                _ => {
+                    tracing::warn!(%value, "dstorage: invalid LARP_DSTORAGE_HDD_MODE; using automatic device detection");
+                    None
+                }
+            }
+        })
+    });
+    override_mode.unwrap_or(file.is_hdd)
+}
+
+
+/// Classify DirectStorage reads for the HDD scheduler. Urgent world/collision
+/// data must be served before general archives; media is background traffic.
+fn hdd_request_class(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    let file = lower.rsplit(['\\', '/']).next().unwrap_or("");
+    if file.contains("audio") || file.contains("movies") || file.contains("movie")
+        || file.contains("sfx") || file.contains("speech") || file.contains("radio")
+        || file.contains("cutscene") || lower.contains("/audio/") || lower.contains("\\audio\\")
+        || lower.contains("/movies/") || lower.contains("\\movies\\")
+    {
+        return 0;
+    }
+    if file == "levels.rpf" || file == "data.rpf" || file == "packs.rpf"
+        || file == "common.rpf" || file.contains("navmesh") || file.contains("collision")
+        || file.contains("bounds") || file.contains("physics") || file.contains("roads")
+        || file.ends_with(".ybn") || file.ends_with(".ybd") || file.ends_with(".ynv")
+        || file.ends_with(".ynd") || file.contains("_col_")
+    {
+        return 2;
+    }
+    1
+}
+
+#[derive(Clone, Copy)]
+struct HddWaiter {
+    class: u8,
+    file_id: u64,
+    offset: u64,
+    id: u64,
+}
+
+struct HddArbiterState {
+    busy: bool,
+    next_id: u64,
+    granted: Option<u64>,
+    last_file: u64,
+    last_offset: u64,
+    waiters: Vec<HddWaiter>,
+}
+
+struct HddArbiter {
+    state: Mutex<HddArbiterState>,
+    ready: Condvar,
+}
+
+struct HddArbiterGuard<'a> { arbiter: &'a HddArbiter, file_id: u64, next_offset: u64 }
+
+impl HddArbiter {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(HddArbiterState {
+                busy: false, next_id: 1, granted: None, last_file: 0,
+                last_offset: 0, waiters: Vec::new(),
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, class: u8, file_id: u64, offset: u64, len: usize) -> HddArbiterGuard<'_> {
+        let next_offset = offset.saturating_add(len as u64);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.busy && state.granted.is_none() && state.waiters.is_empty() {
+            state.busy = true;
+            state.last_file = file_id;
+            state.last_offset = offset;
+            return HddArbiterGuard { arbiter: self, file_id, next_offset };
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        state.waiters.push(HddWaiter { class, file_id, offset, id });
+        loop {
+            if state.granted == Some(id) {
+                state.granted = None;
+                state.last_file = file_id;
+                state.last_offset = offset;
+                return HddArbiterGuard { arbiter: self, file_id, next_offset };
+            }
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn release(&self, file_id: u64, next_offset: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_file = file_id;
+        state.last_offset = next_offset;
+        if state.waiters.is_empty() {
+            state.busy = false;
+            state.granted = None;
+            return;
+        }
+        let best = (0..state.waiters.len()).min_by_key(|&i| {
+            let w = state.waiters[i];
+            let same = w.file_id == state.last_file;
+            let tier = if same && w.offset >= state.last_offset { 0u8 }
+                else if same { 1 } else { 2 };
+            (std::cmp::Reverse(w.class), tier, w.file_id, w.offset, w.id)
+        }).unwrap_or(0);
+        let winner = state.waiters.swap_remove(best);
+        state.busy = true;
+        state.granted = Some(winner.id);
+        self.ready.notify_all();
+    }
+}
+
+impl Drop for HddArbiterGuard<'_> {
+    fn drop(&mut self) {
+        self.arbiter.release(self.file_id, self.next_offset);
+    }
+}
+
+static HDD_ARBITER: HddArbiter = HddArbiter::new();
+
+/// A small, bounded sequential read-ahead cache for HDD archive reads.
+/// 16 lazily allocated 256 KiB slots (4 MiB maximum), keyed by the opened
+/// DirectStorage file object and 4 KiB-aligned offset.
+const HDD_READAHEAD_SLOTS: usize = 16;
+const HDD_READAHEAD_BLOCK: usize = 256 * 1024;
+const HDD_READAHEAD_MAX_REQ: usize = 128 * 1024;
+const HDD_READAHEAD_ALIGN_MASK: u64 = !4095u64;
+
+struct HddReadAheadSlot {
+    file_id: u64,
+    base: u64,
+    valid_len: usize,
+    eof: bool,
+    last_used: u64,
+    data: Option<Box<[u8]>>,
+}
+
+struct HddReadAhead {
+    slots: [HddReadAheadSlot; HDD_READAHEAD_SLOTS],
+    tick: u64,
+}
+
+impl HddReadAhead {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| HddReadAheadSlot {
+                file_id: 0,
+                base: 0,
+                valid_len: 0,
+                eof: false,
+                last_used: 0,
+                data: None,
+            }),
+            tick: 0,
+        }
+    }
+
+    fn copy_cached(&mut self, file_id: u64, offset: u64, out: &mut [u8]) -> Option<usize> {
+        let end = offset.checked_add(out.len() as u64)?;
+        for slot in &mut self.slots {
+            if slot.file_id != file_id || slot.valid_len == 0 || offset < slot.base {
+                continue;
+            }
+            let slot_end = slot.base.saturating_add(slot.valid_len as u64);
+            if end <= slot_end {
+                self.tick = self.tick.wrapping_add(1);
+                slot.last_used = self.tick;
+                let start = (offset - slot.base) as usize;
+                out.copy_from_slice(&slot.data.as_deref()?[start..start + out.len()]);
+                return Some(out.len());
+            }
+            if slot.eof && offset < slot_end {
+                self.tick = self.tick.wrapping_add(1);
+                slot.last_used = self.tick;
+                let start = (offset - slot.base) as usize;
+                let n = (slot.valid_len - start).min(out.len());
+                out[..n].copy_from_slice(&slot.data.as_deref()?[start..start + n]);
+                return Some(n);
+            }
+            if slot.eof && offset >= slot_end && offset < slot_end.saturating_add(HDD_READAHEAD_BLOCK as u64) {
+                self.tick = self.tick.wrapping_add(1);
+                slot.last_used = self.tick;
+                return Some(0);
+            }
+        }
+        None
+    }
+}
+
+static HDD_READAHEAD: OnceLock<Mutex<HddReadAhead>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HddReadAheadMode {
+    Off,
+    Soft,
+    Full,
+}
+
+fn hdd_read_ahead_mode_from(value: Option<&str>) -> HddReadAheadMode {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("full" | "1" | "on" | "true") => HddReadAheadMode::Full,
+        Some("off" | "0" | "false") => HddReadAheadMode::Off,
+        Some("soft" | "2") | None => HddReadAheadMode::Soft,
+        Some(_) => HddReadAheadMode::Soft,
+    }
+}
+
+fn hdd_read_ahead_enabled_for(mode: HddReadAheadMode, path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let basename = lower.rsplit(['\\', '/']).next().unwrap_or("");
+    match mode {
+        HddReadAheadMode::Off => false,
+        HddReadAheadMode::Full => true,
+        HddReadAheadMode::Soft => basename.ends_with(".ttpf") || basename == "levels.rpf",
+    }
+}
+
+/// Soft mirrors Hydra's selective archive read-ahead; Full enables the same
+/// bounded 16 x 256 KiB RAM cache for every HDD archive (4 MiB maximum).
+fn hdd_read_ahead_enabled(path: &str) -> bool {
+    static MODE: OnceLock<HddReadAheadMode> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_DSTORAGE_READAHEAD").ok();
+        let mode = hdd_read_ahead_mode_from(raw.as_deref());
+        tracing::info!(?mode, "dstorage: HDD read-ahead mode (LARP_DSTORAGE_READAHEAD)");
+        mode
+    });
+    hdd_read_ahead_enabled_for(mode, path)
+}
+
+/// Returns Some(bytes read) when a small request is served by the HDD
+/// read-ahead cache; None means the caller should use the ordinary read path.
+fn hdd_read_ahead(file: &std::fs::File, file_id: u64, offset: u64, out: &mut [u8], is_hdd: bool) -> std::io::Result<Option<usize>> {
+    if out.is_empty() || out.len() > HDD_READAHEAD_MAX_REQ {
+        return Ok(None);
+    }
+    let base = offset & HDD_READAHEAD_ALIGN_MASK;
+    let rel = usize::try_from(offset - base).unwrap_or(usize::MAX);
+    if rel.checked_add(out.len()).map_or(true, |end| end > HDD_READAHEAD_BLOCK) {
+        return Ok(None);
+    }
+    let cache = HDD_READAHEAD.get_or_init(|| Mutex::new(HddReadAhead::new()));
+    if let Some(n) = cache.lock().unwrap_or_else(|e| e.into_inner()).copy_cached(file_id, offset, out) {
+        return Ok(Some(n));
+    }
+
+    // Only cache misses touch the disk. The permit is released before any
+    // decompression, so CPU work from other workers remains parallel.
+    let _permit = file_read_limit(is_hdd).map(FileReadLimit::acquire);
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = cache.copy_cached(file_id, offset, out) {
+        return Ok(Some(n));
+    }
+    let slot_idx = cache.slots.iter().position(|s| s.file_id == file_id && s.base == base)
+        .or_else(|| cache.slots.iter().position(|s| s.valid_len == 0 && !s.eof))
+        .unwrap_or_else(|| cache.slots.iter().enumerate().min_by_key(|(_, s)| s.last_used).map_or(0, |(i, _)| i));
+    let copied;
+    {
+        let slot = &mut cache.slots[slot_idx];
+        slot.file_id = 0;
+        slot.base = base;
+        slot.valid_len = 0;
+        slot.eof = false;
+        let data = slot.data.get_or_insert_with(|| vec![0u8; HDD_READAHEAD_BLOCK].into_boxed_slice());
+        let mut filled = 0usize;
+        let mut eof = false;
+        while filled < HDD_READAHEAD_BLOCK {
+            match file.seek_read(&mut data[filled..], base + filled as u64)? {
+                0 => { eof = true; break; }
+                n => filled += n,
+            }
+        }
+        if filled == 0 {
+            return Ok(Some(0));
+        }
+        let available = filled.saturating_sub(rel);
+        let n = available.min(out.len());
+        out[..n].copy_from_slice(&data[rel..rel + n]);
+        copied = n;
+        slot.valid_len = filled;
+        slot.eof = eof;
+    }
+    cache.tick = cache.tick.wrapping_add(1);
+    cache.slots[slot_idx].file_id = file_id;
+    cache.slots[slot_idx].last_used = cache.tick;
+    Ok(Some(copied))
+}
+
+fn file_read_limit(is_hdd: bool) -> Option<&'static FileReadLimit> {
+    static LIMITS: [OnceLock<Option<FileReadLimit>>; 2] = [OnceLock::new(), OnceLock::new()];
+    let index = usize::from(is_hdd);
+    LIMITS[index].get_or_init(|| {
+        let reads = match std::env::var("LARP_DSTORAGE_FILE_READS") {
+            Ok(value) => match value.trim().parse::<usize>() {
+                Ok(reads @ 1..=64) => reads,
+                _ => {
+                    tracing::warn!(%value, "dstorage: LARP_DSTORAGE_FILE_READS must be between 1 and 64");
+                    return None;
+                }
+            },
+            Err(_) if is_hdd => 1,
+            Err(_) => return None,
         };
-        tracing::info!(reads, "dstorage: concurrent archive reads limited");
+        tracing::info!(reads, is_hdd, "dstorage: concurrent archive reads limited");
         Some(FileReadLimit { available: Mutex::new(reads), ready: Condvar::new() })
     }).as_ref()
 }
@@ -1184,22 +2157,55 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    let _permit = file_read_limit().map(FileReadLimit::acquire);
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
-    let mut done = 0;
-    loop {
-        if done == out.len() {
-            break Ok(());
+    let instance = unsafe { &*request.source.cast::<Instance<File>>() };
+    let files = &instance.state.files;
+    let file = files.for_thread();
+    let is_hdd = hdd_storage_mode(&instance.state);
+    if !is_hdd {
+        let _permit = file_read_limit(false).map(FileReadLimit::acquire);
+        let mut done = 0;
+        while done < out.len() {
+            match files.read_at(&mut out[done..], request.offset + done as u64, false) {
+                Ok(0) => return Err(END_OF_FILE),
+                Ok(n) => done += n,
+                Err(error) => return Err(from_win32(&error)),
+            }
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
+        return Ok(());
+    }
+
+    let class = hdd_request_class(&instance.state.path);
+    let file_id = instance.state.cache_id;
+    // Match Hydra: Direct I/O and HDD read-ahead use different physical read paths.
+    // Do not let the buffered read-ahead path bypass the forced unbuffered handle.
+    let read_ahead_eligible = hdd_read_ahead_enabled(&instance.state.path)
+        && !matches!(files.io, Io::Direct | Io::Auto);
+    let mut done = 0usize;
+    while done < out.len() {
+        let chunk_len = (out.len() - done).min(512 * 1024);
+        let chunk = &mut out[done..done + chunk_len];
+        let offset = request.offset + done as u64;
+        let _hdd = HDD_ARBITER.acquire(class, file_id, offset, chunk.len());
+        let result = if read_ahead_eligible && chunk.len() <= HDD_READAHEAD_MAX_REQ {
+            match hdd_read_ahead(file, file_id, offset, chunk, true) {
+                Ok(Some(n)) if n == chunk.len() => Ok(n),
+                Ok(Some(_)) => Ok(0),
+                Ok(None) => file.seek_read(chunk, offset),
+                Err(error) => Err(error),
+            }
+        } else {
+            let _permit = file_read_limit(true).map(FileReadLimit::acquire);
+            files.read_at(chunk, offset, true)
+        };
+        drop(_hdd);
+        match result {
+            Ok(0) => return Err(END_OF_FILE),
             Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
+            Err(error) => return Err(from_win32(&error)),
         }
     }
+    Ok(())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1282,6 +2288,20 @@ mod queue_tests {
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.
+    #[test]
+    fn hdd_read_ahead_modes_match_soft_and_full_policy() {
+        assert_eq!(hdd_read_ahead_mode_from(None), HddReadAheadMode::Soft);
+        assert_eq!(hdd_read_ahead_mode_from(Some("soft")), HddReadAheadMode::Soft);
+        assert_eq!(hdd_read_ahead_mode_from(Some("1")), HddReadAheadMode::Full);
+        assert_eq!(hdd_read_ahead_mode_from(Some("full")), HddReadAheadMode::Full);
+        assert_eq!(hdd_read_ahead_mode_from(Some("off")), HddReadAheadMode::Off);
+        assert!(hdd_read_ahead_enabled_for(HddReadAheadMode::Soft, "G:\\levels.rpf"));
+        assert!(hdd_read_ahead_enabled_for(HddReadAheadMode::Soft, "G:\\textures.ttpf"));
+        assert!(!hdd_read_ahead_enabled_for(HddReadAheadMode::Soft, "G:\\audio.rpf"));
+        assert!(hdd_read_ahead_enabled_for(HddReadAheadMode::Full, "G:\\audio.rpf"));
+        assert!(!hdd_read_ahead_enabled_for(HddReadAheadMode::Off, "G:\\levels.rpf"));
+    }
+
     #[test]
     fn the_queue_table_has_room_after_its_last_method() {
         let table = &QUEUE_VTABLE.0;
