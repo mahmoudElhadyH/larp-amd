@@ -2150,7 +2150,10 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 
     let class = hdd_request_class(&instance.state.path);
     let file_id = instance.state.cache_id;
-    let read_ahead_eligible = hdd_read_ahead_enabled(&instance.state.path);
+    // Match Hydra: Direct I/O and HDD read-ahead use different physical read paths.
+    // Do not let the buffered read-ahead path bypass the forced unbuffered handle.
+    let read_ahead_eligible = hdd_read_ahead_enabled(&instance.state.path)
+        && files.io != Io::Direct;
     let mut done = 0usize;
     while done < out.len() {
         let chunk_len = (out.len() - done).min(512 * 1024);
