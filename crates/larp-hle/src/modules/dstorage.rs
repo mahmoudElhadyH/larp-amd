@@ -26,7 +26,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
-use std::os::windows::fs::FileExt;
+use std::os::windows::fs::FileExt;\nuse windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -383,19 +383,59 @@ static NEXT_HDD_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// File handles used by DirectStorage workers. A separate handle per worker
 /// avoids serializing unrelated reads through one synchronous Windows handle.
+/// Windows file-read strategy, matching Hydra's four selectable modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Io {
+    One,
+    Handles,
+    Overlapped,
+    Direct,
+}
+
+impl Io {
+    fn chosen() -> Self {
+        static CHOSEN: OnceLock<Io> = OnceLock::new();
+        *CHOSEN.get_or_init(|| {
+            let value = std::env::var("LARP_DSTORAGE_IO").unwrap_or_default();
+            let io = match value.trim().to_ascii_lowercase().as_str() {
+                "one" => Io::One,
+                "overlapped" => Io::Overlapped,
+                "direct" => Io::Direct,
+                "handles" | "" => Io::Handles,
+                other => {
+                    tracing::warn!(value = other, "dstorage: invalid LARP_DSTORAGE_IO; using handles");
+                    Io::Handles
+                }
+            };
+            tracing::info!(?io, "dstorage: file I/O strategy (LARP_DSTORAGE_IO)");
+            io
+        })
+    }
+}
+
 struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     direct_others: Box<[OnceLock<Option<std::fs::File>>]>,
+    io: Io,
 }
 
 impl Files {
     fn new(first: std::fs::File) -> Self {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let io = Io::chosen();
+        let handles = match io {
+            Io::One => 0,
+            Io::Overlapped => 1,
+            Io::Handles | Io::Direct => workers,
+        };
+        tracing::debug!(?io, handles, "dstorage: file handles initialized");
         Self {
             first,
-            others: (0..workers).map(|_| OnceLock::new()).collect(),
-            direct_others: (0..workers).map(|_| OnceLock::new()).collect(),
+            others: (0..handles).map(|_| OnceLock::new()).collect(),
+            direct_others: (0..if io == Io::Direct { workers } else { 0 })
+                .map(|_| OnceLock::new()).collect(),
+            io,
         }
     }
 
@@ -403,59 +443,52 @@ impl Files {
         if self.others.is_empty() {
             return &self.first;
         }
-        self.others[this_thread() % self.others.len()]
-            .get_or_init(|| reopen(&self.first))
+        let index = if self.io == Io::Overlapped { 0 } else { this_thread() % self.others.len() };
+        self.others[index]
+            .get_or_init(|| reopen_with_flags(&self.first, if self.io == Io::Overlapped { FILE_FLAG_OVERLAPPED } else { 0 }))
             .as_ref()
             .unwrap_or(&self.first)
     }
 
-    /// Direct I/O is opt-in and used only for rotational storage. Reads that
-    /// cannot satisfy Windows' sector alignment constraints fall back to the
-    /// ordinary cached handle without failing the DirectStorage request.
     fn read_at(&self, out: &mut [u8], offset: u64, is_hdd: bool) -> std::io::Result<usize> {
-        if is_hdd && direct_io_enabled() && !self.direct_others.is_empty() {
-            let index = this_thread() % self.direct_others.len();
-            let direct = self.direct_others[index].get_or_init(|| reopen_direct(&self.first));
-            if let Some(file) = direct.as_ref() {
-                match read_direct(file, out, offset) {
-                    Ok(Some(n)) => return Ok(n),
-                    Ok(None) => {}
-                    Err(error) => {
-                        static WARNED: AtomicBool = AtomicBool::new(false);
-                        if !WARNED.swap(true, Ordering::Relaxed) {
-                            tracing::warn!(%error, "dstorage: unbuffered HDD read failed; falling back to buffered reads");
+        match self.io {
+            Io::One => self.first.seek_read(out, offset),
+            Io::Handles => self.for_thread().seek_read(out, offset),
+            Io::Overlapped => read_overlapped(self.for_thread(), out, offset),
+            Io::Direct if is_hdd => {
+                let index = this_thread() % self.direct_others.len();
+                let direct = self.direct_others[index]
+                    .get_or_init(|| reopen_with_flags(&self.first, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING));
+                if let Some(file) = direct.as_ref() {
+                    match read_direct(file, out, offset) {
+                        Ok(Some(n)) => return Ok(n),
+                        Ok(None) => {}
+                        Err(error) => {
+                            static WARNED: AtomicBool = AtomicBool::new(false);
+                            if !WARNED.swap(true, Ordering::Relaxed) {
+                                tracing::warn!(%error, "dstorage: direct I/O failed; falling back to buffered overlapped reads");
+                            }
                         }
                     }
                 }
+                read_overlapped(self.for_thread(), out, offset)
             }
+            Io::Direct => self.for_thread().seek_read(out, offset),
         }
-        self.for_thread().seek_read(out, offset)
     }
 }
 
-fn direct_io_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let value = std::env::var("LARP_DSTORAGE_IO").unwrap_or_default();
-        matches!(value.trim().to_ascii_lowercase().as_str(), "direct" | "1" | "on" | "true")
-    })
-}
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
 
 /// Opens a per-worker handle with Windows unbuffered + overlapped I/O.
-fn reopen_direct(file: &std::fs::File) -> Option<std::fs::File> {
+fn reopen_with_flags(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, ReOpenFile};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
 
     // SAFETY: the original handle is owned by Files and remains open.
-    let handle = unsafe {
-        ReOpenFile(
-            file.as_raw_handle(),
-            GENERIC_READ,
-            FILE_SHARE_READ,
-            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
-        )
-    };
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, flags) };
     if handle == INVALID_HANDLE_VALUE {
         let error = std::io::Error::last_os_error();
         tracing::warn!(%error, "dstorage: direct-I/O handle unavailable; using buffered reads");
@@ -463,6 +496,44 @@ fn reopen_direct(file: &std::fs::File) -> Option<std::fs::File> {
     }
     // SAFETY: this is a newly opened handle owned by this File.
     Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// Issue one overlapped Windows read and wait for its completion. Each worker
+/// owns a thread-local event; the buffer and OVERLAPPED stay alive until done.
+fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    struct Event(HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) { unsafe { CloseHandle(self.0) }; }
+    }
+    thread_local! {
+        static DONE: Event = Event(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+    }
+    DONE.with(|done| {
+        if done.0.is_null() { return Err(std::io::Error::last_os_error()); }
+        let mut overlapped = OVERLAPPED { hEvent: done.0, ..Default::default() };
+        overlapped.Anonymous.Anonymous.Offset = offset as u32;
+        overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        let len = out.len().min(1 << 30) as u32;
+        let mut n = 0u32;
+        let mut ok = unsafe {
+            ReadFile(file.as_raw_handle(), out.as_mut_ptr(), len, std::ptr::null_mut(), &mut overlapped)
+        } != 0;
+        let mut error = std::io::Error::last_os_error();
+        if ok || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+            ok = unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut n, 1) } != 0;
+            error = std::io::Error::last_os_error();
+        }
+        match error.raw_os_error() {
+            _ if ok => Ok(n as usize),
+            Some(code) if code == ERROR_HANDLE_EOF as i32 => Ok(0),
+            _ => Err(error),
+        }
+    })
 }
 
 /// Reads a sector-aligned span through a FILE_FLAG_NO_BUFFERING handle.
@@ -503,7 +574,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
         let aligned = &mut buffer[skip..skip + aligned_len];
         let mut done = 0usize;
         while done < aligned_len {
-            match file.seek_read(&mut aligned[done..], aligned_start + done as u64) {
+            match read_overlapped(file, &mut aligned[done..], aligned_start + done as u64) {
                 Ok(0) => return Ok(None),
                 Ok(n) if n % SECTOR == 0 || done + n == aligned_len => done += n,
                 Ok(_) => return Ok(None),
