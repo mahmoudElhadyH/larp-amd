@@ -113,7 +113,7 @@ $Launch.Add_Click({
     return
   }
   $drive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($CacheDir.Text))
-  $disk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $drive.TrimEnd('')) -ErrorAction SilentlyContinue
+  $disk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $drive.TrimEnd('\')) -ErrorAction SilentlyContinue
   if ($disk -and $disk.DriveType -eq 3 -and $disk.FreeSpace -lt 5GB) {
     $answer = [System.Windows.MessageBox]::Show('The selected cache drive has less than 5 GiB free. Continue?','Low disk space','YesNo','Warning')
     if ($answer -ne 'Yes') { return }
@@ -139,7 +139,7 @@ $Launch.Add_Click({
     New-Item -ItemType Directory -Path $profile.CacheDir -Force | Out-Null
     $Status.Text = 'Launching with the selected storage profile…'
     $window.Hide()
-    $process = Start-Process -FilePath $entry -WorkingDirectory $root -Wait -PassThru
+    $process = Start-Process -FilePath $env:ComSpec -ArgumentList @('/c', ('"{0}"' -f $entry)) -WorkingDirectory $root -Wait -PassThru
     $Status.Text = "Game launcher exited with code $($process.ExitCode)."
   } catch {
     $Status.Text = "Launch failed: $($_.Exception.Message)"
